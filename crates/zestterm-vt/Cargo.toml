@@ -1,0 +1,9 @@
+[package]
+name = "zestterm-vt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Terminal emulation engine used by zestterm"
+
+[dependencies]
+unicode-width = "0.2"

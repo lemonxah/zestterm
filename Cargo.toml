@@ -1,0 +1,20 @@
+[package]
+name = "zestterm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A GPU terminal emulator with its own terminal engine"
+repository = "https://github.com/lemonxah/zestterm"
+
+[workspace]
+members = ["crates/zestterm-vt"]
+
+[dependencies]
+zestterm-vt = { path = "crates/zestterm-vt" }
+winit = "0.31.0-beta.5"
+wgpu = "30.0.2"
+cosmic-text = "0.19.0"
+portable-pty = "0.9.0"
+pollster = "0.4.0"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+thiserror = "2.0.21"
