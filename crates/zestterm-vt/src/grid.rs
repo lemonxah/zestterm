@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use crate::cell::{Cell, Color, Flags};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub cells: Vec<Cell>,
     pub wrapped: bool,
@@ -17,8 +19,25 @@ impl Row {
     }
 
     pub(crate) fn clear(&mut self, bg: Color) {
-        self.cells.fill(Cell::blank(bg));
+        Cell::erase(&mut self.cells, bg);
         self.wrapped = false;
+    }
+
+    fn kept(&self) -> usize {
+        if self.wrapped {
+            self.cells.len()
+        } else {
+            self.used()
+        }
+    }
+
+    fn compact(&mut self) {
+        let kept = self.kept();
+        if self.cells.capacity() > kept {
+            let mut cells = Vec::with_capacity(kept);
+            cells.extend(self.cells.drain(..kept));
+            self.cells = cells;
+        }
     }
 
     pub fn text(&self) -> String {
@@ -28,15 +47,13 @@ impl Row {
                 continue;
             }
             text.push(cell.ch);
-            if let Some(combining) = &cell.combining {
-                text.push_str(combining);
-            }
+            text.push_str(cell.combining());
         }
         text.truncate(text.trim_end().len());
         text
     }
 
-    fn used(&self) -> usize {
+    pub fn used(&self) -> usize {
         self.cells
             .iter()
             .rposition(|c| !c.is_blank())
@@ -44,10 +61,13 @@ impl Row {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Grid {
     pub rows: VecDeque<Row>,
     pub history: VecDeque<Row>,
     pub limit: usize,
+    pub evicted: usize,
+    loose: usize,
 }
 
 impl Grid {
@@ -58,6 +78,8 @@ impl Grid {
                 .collect(),
             history: VecDeque::new(),
             limit,
+            evicted: 0,
+            loose: 0,
         }
     }
 
@@ -66,10 +88,19 @@ impl Grid {
             return Some(row);
         }
         self.history.push_back(row);
+        self.loose += 1;
         if self.history.len() > self.limit {
+            self.evicted += 1;
             return self.history.pop_front();
         }
         None
+    }
+
+    pub fn compact(&mut self) -> usize {
+        let count = std::mem::take(&mut self.loose).min(self.history.len());
+        let start = self.history.len() - count;
+        self.history.range_mut(start..).for_each(Row::compact);
+        count
     }
 
     pub fn scroll_up(&mut self, top: usize, bottom: usize, count: usize, cols: usize, bg: Color) {
@@ -119,7 +150,12 @@ impl Grid {
             .resize_with(rows, || Row::blank(cols, Color::Default));
     }
 
-    pub fn reflow(&mut self, cols: usize, rows: usize, cursor: (usize, usize)) -> (usize, usize) {
+    pub fn reflow(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cursor: (usize, usize),
+    ) -> ((usize, usize), Vec<usize>) {
         let screen_line = self.history.len();
         let total = screen_line + self.rows.len();
         let cursor_line = self.history.len() + cursor.1;
@@ -137,8 +173,10 @@ impl Grid {
         let mut line: Vec<Cell> = Vec::new();
         let mut mark = None;
         let mut anchor = 0;
+        let mut starts = Vec::with_capacity(source.len());
         for (index, mut row) in source.into_iter().enumerate() {
             let wrapped = row.wrapped;
+            starts.push(out.len() + line.len() / cols);
             if index == cursor_line {
                 mark = Some(line.len() + cursor.0);
             }
@@ -177,11 +215,17 @@ impl Grid {
         self.history = out.into();
         while self.history.len() > self.limit {
             self.history.pop_front();
+            self.evicted += 1;
         }
+        self.history.iter_mut().for_each(Row::compact);
+        self.loose = 0;
         self.rows = screen.into();
+        for row in &mut self.rows {
+            row.cells.resize(cols, Cell::default());
+        }
         self.rows
             .resize_with(rows, || Row::blank(cols, Color::Default));
-        (target.0, target.1 - first)
+        ((target.0, target.1 - first), starts)
     }
 }
 
@@ -224,7 +268,6 @@ fn wrap_line(
         let column = row.len() + mark.saturating_sub(length);
         target = Some((column.min(cols - 1), out.len()));
     }
-    row.resize(cols, Cell::default());
     out.push(Row {
         cells: row,
         wrapped: false,

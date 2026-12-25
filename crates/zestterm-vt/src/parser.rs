@@ -1,7 +1,9 @@
-const MAX_PARAMS: usize = 32;
-const MAX_STRING: usize = 16 * 1024 * 1024;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default)]
+const MAX_PARAMS: usize = 32;
+const MAX_STRING: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Params {
     values: [u16; MAX_PARAMS],
     present: u32,
@@ -71,7 +73,7 @@ pub trait Perform {
     fn apc(&mut self, data: &[u8]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Text {
     Osc,
     Dcs,
@@ -79,7 +81,7 @@ enum Text {
     Ignored,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum State {
     Ground,
     Escape,
@@ -89,11 +91,13 @@ enum State {
     TextEscape(Text),
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Parser {
     state: State,
     params: Params,
     private: u8,
     intermediate: u8,
+    #[serde(with = "serde_bytes")]
     text: Vec<u8>,
     overflow: bool,
     utf8: [u8; 4],
@@ -135,6 +139,19 @@ impl Parser {
                     if run > 0 {
                         out.print_ascii(&rest[..run]);
                         index += run;
+                    } else if rest[0] >= 0xc2 && rest.len() >= 4 {
+                        let run = rest.iter().position(|b| *b < 0x80).unwrap_or(rest.len());
+                        let text = match std::str::from_utf8(&rest[..run]) {
+                            Ok(text) => text,
+                            Err(error) => std::str::from_utf8(&rest[..error.valid_up_to()])
+                                .unwrap_or_default(),
+                        };
+                        text.chars().for_each(|ch| out.print(ch));
+                        index += text.len();
+                        if text.is_empty() {
+                            self.ground(rest[0], out);
+                            index += 1;
+                        }
                     } else {
                         self.ground(rest[0], out);
                         index += 1;

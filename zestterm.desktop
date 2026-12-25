@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=ZestTerm
+GenericName=Terminal
+Comment=GPU terminal emulator with images, vim motions and themes
+Exec=zestterm
+TryExec=zestterm
+Icon=zestterm
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;
+Keywords=shell;console;command;prompt;tty;
+StartupNotify=false
+StartupWMClass=zestterm
+X-TerminalArgExec=-e

@@ -46,13 +46,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let texel = textureSampleLevel(atlas, samp, in.uv, 0.0);
     switch in.kind {
         case 1u: {
-            return vec4<f32>(in.color.rgb, in.color.a * texel.a);
+            return vec4<f32>(in.color.rgb, 1.0) * (in.color.a * texel.a);
         }
         case 2u: {
-            return vec4<f32>(texel.rgb, texel.a * in.color.a);
+            return vec4<f32>(texel.rgb, 1.0) * (texel.a * in.color.a);
         }
         default: {
-            return in.color;
+            return vec4<f32>(in.color.rgb, 1.0) * in.color.a;
         }
     }
 }

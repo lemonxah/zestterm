@@ -1,0 +1,55 @@
+theme = ""
+prefix = "ctrl+a"
+shell = []
+scrollback = 10000
+
+[window]
+opacity = 1.0
+blur = false
+padding = 6.0
+decorations = true
+width = 960.0
+height = 600.0
+
+[font]
+family = ""
+size = 11.0
+line_height = 1.0
+
+[cursor]
+shape = "line"
+blink = true
+blink_interval = 500
+thickness = 2.0
+
+[status]
+enabled = true
+position = "bottom"
+left = ["mode", "tabs", "directory", "git"]
+right = ["pending", "search", "scroll", "process", "size"]
+
+[sessions]
+enabled = true
+on_close = "end"
+keep_lost = 60
+
+[selection]
+copy_on_select = false
+leave_vi_mode_on_yank = false
+
+[clipboard]
+programs_can_write = true
+programs_can_read = false
+
+[tty]
+monitor = ""
+scale = 0.0
+keyboard_layout = ""
+repeat_delay = 400
+repeat_rate = 30
+pointer_speed = 0.0
+hand_over = "ask"
+
+[colors]
+
+[keys]

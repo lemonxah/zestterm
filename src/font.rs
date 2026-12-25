@@ -1,13 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Command;
 
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
-    Wrap,
+    Wrap, fontdb,
 };
+use unicode_width::UnicodeWidthChar;
 use zestterm_vt::{Cell, Flags};
 
 pub const ATLAS_SIZE: u32 = 2048;
+
+const JOINERS: [char; 3] = ['\u{200d}', '\u{fe0e}', '\u{fe0f}'];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
@@ -26,7 +30,7 @@ pub struct Upload {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     ch: char,
-    combining: Option<Box<str>>,
+    combining: Box<str>,
     bold: bool,
     italic: bool,
 }
@@ -63,63 +67,130 @@ pub struct Fonts {
     cache: SwashCache,
     buffer: Buffer,
     family: String,
-    icons: Option<String>,
+    line_height: f32,
+    icons: Option<Option<String>>,
+    emoji: Option<Option<String>>,
+    files: HashSet<PathBuf>,
+    styles: HashSet<(String, bool, bool)>,
+    everything: bool,
     glyphs: HashMap<Key, Vec<Sprite>>,
+    absent: HashMap<char, bool>,
+    substitutes: HashMap<char, Option<String>>,
     shelf: Shelf,
     full: bool,
     pub uploads: Vec<Upload>,
     pub cell: (u32, u32),
 }
 
-fn default_family() -> String {
-    if let Ok(family) = std::env::var("ZESTTERM_FONT") {
-        return family;
-    }
-    Command::new("fc-match")
-        .args(["-f", "%{family[0]}", "monospace"])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "monospace".into())
+struct Match {
+    path: PathBuf,
+    family: String,
 }
 
-fn icon_family(system: &FontSystem) -> Option<String> {
-    let names: Vec<&str> = system
-        .db()
-        .faces()
-        .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+fn font_match(pattern: &str) -> Option<Match> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}\n%{family[0]}", "--", pattern])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let (path, family) = text.split_once('\n')?;
+    (!path.is_empty() && !family.is_empty()).then(|| Match {
+        path: path.into(),
+        family: family.to_owned(),
+    })
+}
+
+fn escaped(family: &str) -> String {
+    let mut out = String::with_capacity(family.len());
+    for c in family.chars() {
+        if matches!(c, '\\' | '-' | ':' | ',') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn icon_family(main: &str) -> Option<String> {
+    let output = Command::new("fc-list")
+        .args([":charset=e0b0", "family"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split(',').next())
         .filter(|name| name.contains("Nerd Font"))
         .collect();
+    names.sort_unstable();
+    let own = format!("{main} Mono");
     names
         .iter()
         .find(|name| **name == "Symbols Nerd Font Mono")
+        .or_else(|| names.iter().find(|name| **name == own))
         .or_else(|| names.iter().find(|name| name.ends_with("Mono")))
         .or(names.first())
         .map(|name| (*name).to_owned())
 }
 
+fn is_icon(ch: char) -> bool {
+    matches!(ch, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}')
+}
+
+fn is_emoji(ch: char) -> bool {
+    matches!(ch, '\u{2300}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}') && ch.width() == Some(2)
+}
+
 impl Fonts {
-    pub fn new(size: f32) -> Self {
-        let mut system = FontSystem::new();
+    pub fn new(family: &str, size: f32, line_height: f32) -> Self {
+        let locale = std::env::var("LANG")
+            .ok()
+            .and_then(|lang| Some(lang.split(['.', '@']).next()?.replace('_', "-")))
+            .filter(|lang| lang.contains('-'))
+            .unwrap_or_else(|| "en-US".into());
+        let system = FontSystem::new_with_locale_and_db(locale, fontdb::Database::new());
         let metrics = Metrics::new(size, size * 1.25);
-        let mut buffer = Buffer::new(&mut system, metrics);
+        let mut buffer = Buffer::new_empty(metrics);
         buffer.set_wrap(Wrap::None);
-        let icons = icon_family(&system);
         let mut fonts = Self {
-            icons,
+            icons: None,
+            emoji: None,
+            files: HashSet::new(),
+            styles: HashSet::new(),
+            everything: false,
             system,
             cache: SwashCache::new(),
             buffer,
-            family: default_family(),
+            family: String::new(),
+            line_height,
             glyphs: HashMap::new(),
+            absent: HashMap::new(),
+            substitutes: HashMap::new(),
             shelf: Shelf::default(),
             full: false,
             uploads: Vec::new(),
             cell: (1, 1),
         };
-        fonts.set_size(size);
+        fonts.configure(family, size, line_height);
         fonts
+    }
+
+    pub fn configure(&mut self, family: &str, size: f32, line_height: f32) {
+        let chosen = std::env::var("ZESTTERM_FONT").ok();
+        let wanted = match chosen {
+            Some(chosen) if family.is_empty() => chosen,
+            _ if family.is_empty() => "monospace".into(),
+            _ => family.to_owned(),
+        };
+        self.family = self.load(&escaped(&wanted)).unwrap_or(wanted);
+        if self.system.db().is_empty() {
+            self.everything = true;
+            self.system.db_mut().load_system_fonts();
+        }
+        self.icons = None;
+        self.substitutes.clear();
+        self.line_height = line_height;
+        self.set_size(size);
     }
 
     pub fn set_size(&mut self, size: f32) {
@@ -139,7 +210,10 @@ impl Fonts {
                 height = metrics.ascent + metrics.descent + metrics.leading;
             }
         }
-        self.cell = (width.round().max(1.0) as u32, height.ceil().max(1.0) as u32);
+        self.cell = (
+            width.round().max(1.0) as u32,
+            (height * self.line_height).ceil().max(1.0) as u32,
+        );
         self.buffer
             .set_metrics(Metrics::new(size, self.cell.1 as f32));
         self.clear();
@@ -160,17 +234,66 @@ impl Fonts {
         full
     }
 
-    fn shape(&mut self, text: &str, bold: bool, italic: bool) {
-        let private = text
-            .chars()
-            .next()
-            .is_some_and(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'));
-        let family = match &self.icons {
-            Some(icons) if private => icons,
-            _ => &self.family,
+    fn load(&mut self, pattern: &str) -> Option<String> {
+        if self.everything {
+            return None;
+        }
+        let Some(found) = font_match(pattern) else {
+            self.everything = true;
+            self.system.db_mut().load_system_fonts();
+            return None;
         };
+        if !self.files.contains(&found.path) {
+            let _ = self.system.db_mut().load_font_file(&found.path);
+            self.files.insert(found.path);
+        }
+        Some(found.family)
+    }
+
+    fn icons(&mut self) -> Option<String> {
+        if self.icons.is_none() {
+            self.icons = Some(icon_family(&self.family));
+        }
+        self.icons.clone().flatten()
+    }
+
+    fn emoji(&mut self) -> Option<String> {
+        if self.emoji.is_none() {
+            let family = self.load("emoji:color=true:charset=1f600");
+            self.emoji = Some(family);
+        }
+        self.emoji.clone().flatten()
+    }
+
+    fn load_style(&mut self, family: &str, bold: bool, italic: bool) {
+        let style = (family.to_owned(), bold, italic);
+        if self.styles.contains(&style) {
+            return;
+        }
+        let mut pattern = escaped(family);
+        if bold {
+            pattern.push_str(":bold");
+        }
+        if italic {
+            pattern.push_str(":italic");
+        }
+        self.load(&pattern);
+        self.styles.insert(style);
+    }
+
+    fn shape(&mut self, text: &str, bold: bool, italic: bool) {
+        let first = text.chars().next().unwrap_or(' ');
+        let special = if is_icon(first) {
+            self.icons()
+        } else if is_emoji(first) || text.contains('\u{fe0f}') {
+            self.emoji()
+        } else {
+            self.substitutes.get(&first).cloned().flatten()
+        };
+        let family = special.unwrap_or_else(|| self.family.clone());
+        self.load_style(&family, bold, italic);
         let attrs = Attrs::new()
-            .family(Family::Name(family))
+            .family(Family::Name(&family))
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
             .style(if italic { Style::Italic } else { Style::Normal });
         self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
@@ -180,7 +303,7 @@ impl Fonts {
     pub fn glyph(&mut self, cell: &Cell) -> &[Sprite] {
         let key = Key {
             ch: cell.ch,
-            combining: cell.combining.clone(),
+            combining: cell.combining().into(),
             bold: cell.flags.contains(Flags::BOLD),
             italic: cell.flags.contains(Flags::ITALIC),
         };
@@ -191,10 +314,67 @@ impl Fonts {
         &self.glyphs[&key]
     }
 
+    fn known_text(&self, base: char, marks: &str) -> String {
+        let absent = |ch: &char| self.absent.get(ch).copied().unwrap_or(false);
+        if absent(&base) {
+            return String::from(char::REPLACEMENT_CHARACTER);
+        }
+        std::iter::once(base)
+            .chain(marks.chars().filter(|ch| !absent(ch)))
+            .collect()
+    }
+
+    fn substitute(&mut self, ch: char) {
+        let family = escaped(&self.family);
+        let found = self.load(&format!(
+            "{family}:outline=true:scalable=true:charset={:x}",
+            u32::from(ch)
+        ));
+        self.substitutes.insert(ch, found);
+    }
+
+    fn uses_emoji_font(&self) -> bool {
+        let Some(Some(emoji)) = &self.emoji else {
+            return false;
+        };
+        self.buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs)
+            .filter_map(|glyph| self.system.db().face(glyph.font_id))
+            .any(|face| face.families.iter().any(|(name, _)| name == emoji))
+    }
+
+    fn lacks_glyph(&self) -> bool {
+        self.buffer
+            .layout_runs()
+            .any(|run| run.glyphs.iter().any(|glyph| glyph.glyph_id == 0))
+    }
+
     fn rasterize(&mut self, key: &Key) -> Vec<Sprite> {
-        let mut text = String::from(key.ch);
-        text.push_str(key.combining.as_deref().unwrap_or(""));
-        self.shape(&text, key.bold, key.italic);
+        let marks = &*key.combining;
+        self.shape(&self.known_text(key.ch, marks), key.bold, key.italic);
+        if self.lacks_glyph() {
+            for ch in std::iter::once(key.ch).chain(marks.chars()) {
+                if !JOINERS.contains(&ch) && !self.absent.contains_key(&ch) {
+                    self.shape(ch.encode_utf8(&mut [0; 4]), false, false);
+                    if self.lacks_glyph() {
+                        self.substitute(ch);
+                        self.shape(ch.encode_utf8(&mut [0; 4]), false, false);
+                    }
+                    let absent = self.lacks_glyph();
+                    self.absent.insert(ch, absent);
+                }
+            }
+            self.shape(&self.known_text(key.ch, marks), key.bold, key.italic);
+        }
+        if !is_emoji(key.ch)
+            && !marks.contains('\u{fe0f}')
+            && !self.substitutes.contains_key(&key.ch)
+            && self.uses_emoji_font()
+        {
+            self.substitute(key.ch);
+            self.shape(&self.known_text(key.ch, marks), key.bold, key.italic);
+        }
         let glyphs: Vec<_> = self
             .buffer
             .layout_runs()
@@ -245,5 +425,29 @@ impl Fonts {
             });
         }
         sprites
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_only_the_fonts_it_needs() {
+        let mut fonts = Fonts::new("", 16.0, 1.0);
+        assert!(fonts.cell.0 > 1 && fonts.cell.1 > fonts.cell.0);
+        let mut cell = Cell::default();
+        for ch in 'a'..='z' {
+            cell.ch = ch;
+            assert!(!fonts.glyph(&cell).is_empty());
+        }
+        assert_eq!(fonts.files.len(), 1);
+        for ch in ['你', '好', '😀', '\u{10eeef}'] {
+            cell.ch = ch;
+            fonts.glyph(&cell);
+        }
+        assert!(fonts.files.len() <= 5);
+        cell.ch = '⏺';
+        assert!(fonts.glyph(&cell).iter().all(|sprite| !sprite.colored));
     }
 }

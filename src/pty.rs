@@ -1,23 +1,48 @@
-use std::io::{Read, Write};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use winit::event_loop::EventLoopProxy;
-use zestterm_vt::Terminal;
+
+pub static EXTRA: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
+
+const FOREIGN: [&str; 14] = [
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "KITTY_PUBLIC_KEY",
+    "KITTY_INSTALLATION_DIR",
+    "KITTY_LISTEN_ON",
+    "ALACRITTY_WINDOW_ID",
+    "ALACRITTY_SOCKET",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_BIN_DIR",
+    "WEZTERM_PANE",
+    "WEZTERM_EXECUTABLE",
+    "KONSOLE_VERSION",
+    "VTE_VERSION",
+    "TERMINFO",
+];
 
 #[derive(Error, Debug)]
 pub enum PtyError {
     #[error("could not start the shell: {0}")]
     Start(String),
     #[error("could not start a terminal thread: {0}")]
-    Thread(#[from] std::io::Error),
+    Thread(#[from] io::Error),
+    #[error("{0}")]
+    Session(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridSize {
     pub cols: usize,
     pub rows: usize,
@@ -36,141 +61,301 @@ impl GridSize {
     }
 }
 
-struct Shared {
-    terminal: Mutex<Terminal>,
-    dirty: AtomicBool,
-    closed: AtomicBool,
+#[derive(Serialize, Deserialize)]
+pub struct Launch {
+    program: Vec<String>,
+    directory: Option<OsString>,
+    environment: Vec<(OsString, OsString)>,
 }
 
-pub struct Session {
-    shared: Arc<Shared>,
+impl Launch {
+    pub fn new(program: &[String], directory: Option<PathBuf>) -> Self {
+        let program = if program.is_empty() {
+            vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
+        } else {
+            program.to_vec()
+        };
+        let directory = directory
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .map(PathBuf::into_os_string);
+        let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(name, _)| FOREIGN.iter().all(|foreign| name != foreign))
+            .collect();
+        environment.push(("TERM".into(), "xterm-256color".into()));
+        for (name, value) in EXTRA.get().into_iter().flatten() {
+            environment.push((name.into(), value.clone()));
+        }
+        for (name, value) in [
+            ("COLORTERM", "truecolor"),
+            ("TERM_PROGRAM", "zestterm"),
+            ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ] {
+            environment.push((name.into(), value.into()));
+        }
+        Self {
+            program,
+            directory,
+            environment,
+        }
+    }
+
+    fn command(&self) -> CommandBuilder {
+        let mut command = CommandBuilder::from_argv(self.program.iter().map(Into::into).collect());
+        if let Some(directory) = &self.directory {
+            command.cwd(directory);
+        }
+        command.env_clear();
+        for (name, value) in &self.environment {
+            command.env(name, value);
+        }
+        command
+    }
+}
+
+struct Channel {
+    file: File,
+    wake: UnixStream,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Channel {
+    fn wait(&self, events: libc::c_short) -> bool {
+        let watch = |fd, events| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let mut fds = [
+            watch(self.file.as_raw_fd(), events),
+            watch(self.wake.as_raw_fd(), libc::POLLIN),
+        ];
+        loop {
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+                return !self.stopped.load(Ordering::Acquire) && fds[1].revents == 0;
+            }
+            if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
+    fn read(&self, buffer: &mut [u8]) -> usize {
+        while !self.stopped.load(Ordering::Acquire) {
+            match (&self.file).read(buffer) {
+                Ok(count) => return count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if !self.wait(libc::POLLIN) {
+                        return 0;
+                    }
+                }
+                Err(_) => return 0,
+            }
+        }
+        0
+    }
+
+    fn write(&self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            match (&self.file).write(bytes) {
+                Ok(count) if count > 0 => bytes = &bytes[count..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() != ErrorKind::WouldBlock => return false,
+                _ => {
+                    if !self.wait(libc::POLLOUT) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn own_file(master: &dyn MasterPty) -> io::Result<File> {
+    let raw = master.as_raw_fd().ok_or(ErrorKind::Unsupported)?;
+    let file = File::from(unsafe { BorrowedFd::borrow_raw(raw) }.try_clone_to_owned()?);
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+pub struct Pty {
+    pub pid: i32,
     master: Box<dyn MasterPty + Send>,
     input: Sender<Vec<u8>>,
-    size: GridSize,
+    stopped: Arc<AtomicBool>,
+    _wake: UnixStream,
 }
 
-fn command(args: &[String]) -> CommandBuilder {
-    let mut command = match args {
-        [] => CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())),
-        [program, rest @ ..] => {
-            let mut command = CommandBuilder::new(program);
-            command.args(rest);
-            command
-        }
-    };
-    if let Ok(directory) = std::env::current_dir() {
-        command.cwd(directory);
-    }
-    command.env("TERM", "xterm-256color");
-    command.env("COLORTERM", "truecolor");
-    command.env("TERM_PROGRAM", "zestterm");
-    command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-    command
-}
-
-impl Session {
-    pub fn start(
-        args: &[String],
-        terminal: Terminal,
+impl Pty {
+    pub fn spawn(
+        launch: &Launch,
         size: GridSize,
-        proxy: EventLoopProxy,
+        mut output: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
     ) -> Result<Self, PtyError> {
-        let start = |err: &dyn std::fmt::Display| PtyError::Start(err.to_string());
+        let start = |error: &dyn std::fmt::Display| PtyError::Start(error.to_string());
         let pair = native_pty_system()
             .openpty(size.pty())
             .map_err(|e| start(&e))?;
+        let (own_wake, wake) = UnixStream::pair()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let channel = Arc::new(Channel {
+            file: own_file(&*pair.master)?,
+            wake,
+            stopped: stopped.clone(),
+        });
         let mut child = pair
             .slave
-            .spawn_command(command(args))
+            .spawn_command(launch.command())
             .map_err(|e| start(&e))?;
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| start(&e))?;
-        let mut writer = pair.master.take_writer().map_err(|e| start(&e))?;
-        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
-        let shared = Arc::new(Shared {
-            terminal: Mutex::new(terminal),
-            dirty: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        });
+        let pid = child.process_id().map_or(0, |pid| pid as i32);
+        let (input, queue) = mpsc::channel::<Vec<u8>>();
 
+        let writer = channel.clone();
         thread::Builder::new()
             .name("pty-writer".into())
             .spawn(move || {
-                while let Ok(bytes) = input_rx.recv() {
-                    if writer
-                        .write_all(&bytes)
-                        .and_then(|()| writer.flush())
-                        .is_err()
-                    {
+                while let Ok(bytes) = queue.recv() {
+                    if !writer.write(&bytes) {
                         break;
                     }
                 }
             })?;
 
-        let state = shared.clone();
         let replies = input.clone();
         thread::Builder::new()
             .name("pty-reader".into())
             .spawn(move || {
                 let mut buffer = vec![0; 64 * 1024];
-                while let Ok(count) = reader.read(&mut buffer) {
+                loop {
+                    let count = channel.read(&mut buffer);
                     if count == 0 {
                         break;
                     }
-                    let reply = {
-                        let mut terminal = lock(&state.terminal);
-                        terminal.feed(&buffer[..count]);
-                        terminal.take_replies()
-                    };
+                    let reply = output(&buffer[..count]);
                     if !reply.is_empty() {
                         let _ = replies.send(reply);
                     }
-                    if !state.dirty.swap(true, Ordering::AcqRel) {
-                        proxy.wake_up();
-                    }
                 }
+                drop((channel, replies, output));
                 let _ = child.wait();
-                state.closed.store(true, Ordering::Release);
-                proxy.wake_up();
+                ended();
             })?;
 
         Ok(Self {
-            shared,
+            pid,
             master: pair.master,
             input,
-            size,
+            stopped,
+            _wake: own_wake,
         })
-    }
-
-    pub fn terminal(&self) -> MutexGuard<'_, Terminal> {
-        lock(&self.shared.terminal)
-    }
-
-    pub fn take_dirty(&self) -> bool {
-        self.shared.dirty.swap(false, Ordering::AcqRel)
-    }
-
-    pub fn closed(&self) -> bool {
-        self.shared.closed.load(Ordering::Acquire)
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
         let _ = self.input.send(bytes);
     }
 
-    pub fn resize(&mut self, size: GridSize) {
-        if size == self.size {
-            return;
-        }
-        self.size = size;
-        let mut terminal = self.terminal();
-        terminal.resize(size.cols, size.rows);
-        terminal.set_pixel_size(size.width, size.height);
-        drop(terminal);
+    pub fn resize(&self, size: GridSize) {
         let _ = self.master.resize(size.pty());
     }
 }
 
-fn lock(terminal: &Mutex<Terminal>) -> MutexGuard<'_, Terminal> {
-    terminal.lock().unwrap_or_else(PoisonError::into_inner)
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    const SIZE: GridSize = GridSize {
+        cols: 80,
+        rows: 24,
+        width: 800,
+        height: 480,
+    };
+
+    fn start(script: &str) -> (Pty, Arc<Mutex<Vec<u8>>>, Receiver<()>) {
+        let program = ["/bin/sh", "-c", script].map(str::to_owned);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tell, ended) = mpsc::channel();
+        let output = seen.clone();
+        let pty = Pty::spawn(
+            &Launch::new(&program, None),
+            SIZE,
+            move |bytes| {
+                output.lock().unwrap().extend_from_slice(bytes);
+                Vec::new()
+            },
+            move || {
+                let _ = tell.send(());
+            },
+        )
+        .unwrap();
+        (pty, seen, ended)
+    }
+
+    fn wait_for(seen: &Mutex<Vec<u8>>, text: &str) {
+        for _ in 0..500 {
+            if String::from_utf8_lossy(&seen.lock().unwrap()).contains(text) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seen = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        panic!("{text:?} is not in {seen:?}");
+    }
+
+    #[test]
+    fn a_program_is_fed_and_reports_its_end() {
+        let (pty, seen, ended) = start("read a; echo got-$a-$COLORTERM");
+        pty.write(b"one\n".to_vec());
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_for(&seen, "got-one-truecolor");
+    }
+
+    #[test]
+    fn dropping_hangs_up_without_typing_anything() {
+        let file = std::env::temp_dir().join(format!("zestterm-pty-{}", std::process::id()));
+        let path = file.display();
+        let script = format!(
+            "trap 'echo hup > {path}; exit' HUP; echo ready; read a; echo typed > {path}; while :; do sleep 0.1; done"
+        );
+        let (pty, seen, ended) = start(&script);
+        wait_for(&seen, "ready");
+        pty.write(b"half a line".to_vec());
+        drop(pty);
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        let written = std::fs::read_to_string(&file);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(written.unwrap(), "hup\n");
+    }
+
+    #[test]
+    fn a_program_that_never_stops_writing_can_be_closed() {
+        let (pty, seen, ended) = start("yes");
+        wait_for(&seen, "y");
+        drop(pty);
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error() {
+        let launch = Launch::new(&["/no/such/program".to_owned()], None);
+        let result = Pty::spawn(&launch, SIZE, |_| Vec::new(), || {});
+        assert!(matches!(result, Err(PtyError::Start(_))));
+    }
 }
