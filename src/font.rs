@@ -447,7 +447,12 @@ mod tests {
             fonts.glyph(&cell);
         }
         assert!(fonts.files.len() <= 5);
+        let plain = Command::new("fc-list")
+            .args([":charset=23fa:outline=true:color=false", "family"])
+            .output()
+            .is_ok_and(|output| !output.stdout.is_empty());
         cell.ch = '⏺';
-        assert!(fonts.glyph(&cell).iter().all(|sprite| !sprite.colored));
+        let colored = fonts.glyph(&cell).iter().any(|sprite| sprite.colored);
+        assert!(!(plain && colored));
     }
 }
