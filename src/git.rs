@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -105,24 +108,72 @@ fn parse(text: &str) -> Option<Repository> {
     (!repository.head.is_empty()).then_some(repository)
 }
 
-fn read(directory: &Path) -> Option<Repository> {
-    let (root, git_directory) = locate(directory)?;
-    let output = Command::new("git")
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-        .args(["status", "--porcelain=v2", "--branch"])
-        .current_dir(directory)
+fn git(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("--no-optional-locks")
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "safe.bareRepository=explicit"])
+        .current_dir(root)
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
+        .stderr(Stdio::null());
+    command
+}
+
+fn answer(command: &mut Command) -> Option<Vec<u8>> {
+    let output = command.output().ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn untrusted_filters(settings: &[u8]) -> BTreeSet<&[u8]> {
+    let mut fields = settings.split(|byte| *byte == 0);
+    let mut names = BTreeSet::new();
+    let mut untrusted = false;
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        let filter = key.strip_prefix(b"filter.");
+        if !matches!(scope, b"system" | b"global" | b"command") {
+            untrusted |= filter.is_some() || key.starts_with(b"lfs.extension.");
+        }
+        if let Some(rest) = filter
+            && let Some(end) = rest.iter().rposition(|byte| *byte == b'.')
+        {
+            names.insert(&rest[..end]);
+        }
+    }
+    if untrusted { names } else { BTreeSet::new() }
+}
+
+fn read(directory: &Path) -> Option<Repository> {
+    let (root, git_directory) = locate(directory)?;
+    let settings =
+        answer(git(&root).args(["config", "--list", "--null", "--name-only", "--show-scope"]))?;
+    let mut status = git(&root);
+    status.args(["status", "--porcelain=v2", "--branch"]);
+    status.arg("--ignore-submodules=dirty");
+    let mut count = 0;
+    for name in untrusted_filters(&settings) {
+        for (variable, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+            let key = [b"filter.", name, b".", variable.as_bytes()].concat();
+            status
+                .env(format!("GIT_CONFIG_KEY_{count}"), OsString::from_vec(key))
+                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        status.env("GIT_CONFIG_COUNT", count.to_string());
+    }
+    let output = answer(&mut status)?;
     Some(Repository {
         root,
         operation: operation(&git_directory),
-        ..parse(&String::from_utf8_lossy(&output.stdout))?
+        ..parse(&String::from_utf8_lossy(&output))?
     })
 }
 
@@ -343,19 +394,105 @@ mod tests {
         assert_eq!(repository.conflicts, 1);
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn programs_named_by_the_repository_are_not_run() {
-        use std::os::unix::fs::PermissionsExt;
-        let scratch = Scratch::new("monitor");
+    fn age(path: &Path) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+
+    fn with_a_commit(name: &str) -> (Scratch, String) {
+        let scratch = Scratch::new(name);
         scratch.write("a", "1");
         scratch.git(&["add", "."]);
-        let hook = scratch.0.join("hook.sh");
-        scratch.write("hook.sh", "#!/bin/sh\ntouch ran\n");
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        scratch.git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        scratch.git(&["commit", "-q", "-m", "one"]);
+        let program = format!("touch '{}'; cat", scratch.0.join("ran").display());
+        (scratch, program)
+    }
+
+    #[test]
+    fn a_file_monitor_of_the_repository_is_not_run() {
+        let (scratch, program) = with_a_commit("monitor");
+        scratch.git(&["config", "core.fsmonitor", &program]);
         assert!(read(&scratch.0).is_some());
         assert!(!scratch.0.join("ran").exists());
+    }
+
+    #[test]
+    fn filters_of_the_repository_are_not_run() {
+        for (name, variable) in [("plain", "clean"), ("a=b.c", "clean"), ("plain", "process")] {
+            let (scratch, program) = with_a_commit("filter");
+            let set = |key: &str, value: &str| {
+                scratch.git(&["config", &format!("filter.{name}.{key}"), value]);
+            };
+            set(variable, &program);
+            set("required", "true");
+            scratch.write(".git/info/attributes", &format!("a filter={name}\n"));
+            age(&scratch.0.join("a"));
+            let repository = read(&scratch.0).unwrap();
+            assert!(!scratch.0.join("ran").exists(), "{name} {variable}");
+            assert_eq!(repository.modified, 0);
+        }
+    }
+
+    #[test]
+    fn filters_of_submodules_are_not_run() {
+        let (scratch, program) = with_a_commit("outer");
+        let (inner, _) = with_a_commit("inner");
+        inner.git(&["config", "filter.x.clean", &program]);
+        inner.write(".git/info/attributes", "a filter=x\n");
+        let inside = scratch.0.join("inner");
+        fs::rename(&inner.0, &inside).unwrap();
+        scratch.git(&["add", "inner"]);
+        scratch.git(&["commit", "-q", "-m", "two"]);
+        age(&inside.join("a"));
+        assert_eq!(read(&scratch.0).unwrap().modified, 0);
+        assert!(!scratch.0.join("ran").exists());
+    }
+
+    #[test]
+    fn a_repository_stored_as_plain_files_is_not_read() {
+        let (scratch, program) = with_a_commit("bare");
+        let (inner, _) = with_a_commit("planted");
+        inner.git(&["config", "core.fsmonitor", &program]);
+        inner.git(&["config", "core.worktree", inner.0.to_str().unwrap()]);
+        let planted = scratch.0.join("planted");
+        fs::rename(inner.0.join(".git"), &planted).unwrap();
+        let repository = read(&planted).unwrap();
+        assert_eq!(repository.root, scratch.0);
+        assert_eq!(repository.untracked, 1);
+        assert!(!scratch.0.join("ran").exists());
+    }
+
+    #[test]
+    fn missing_objects_are_not_fetched() {
+        let (scratch, program) = with_a_commit("partial");
+        let tree = scratch.run(&["rev-parse", "HEAD^{tree}"]).stdout;
+        let tree = String::from_utf8(tree).unwrap();
+        for (key, value) in [
+            ("core.repositoryFormatVersion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("protocol.file.allow", "always"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadPack", &program),
+            ("remote.origin.url", scratch.0.to_str().unwrap()),
+        ] {
+            scratch.git(&["config", key, value]);
+        }
+        let (folder, file) = tree.trim().split_at(2);
+        fs::remove_file(scratch.0.join(".git/objects").join(folder).join(file)).unwrap();
+        read(&scratch.0);
+        assert!(!scratch.0.join("ran").exists());
+    }
+
+    #[test]
+    fn filters_are_trusted_unless_the_repository_adds_commands() {
+        let global = b"global\0filter.lfs.clean\0global\0filter.lfs.process\0";
+        assert!(untrusted_filters(global).is_empty());
+        let harmless = [&global[..], b"local\0lfs.repositoryformatversion\0"].concat();
+        assert!(untrusted_filters(&harmless).is_empty());
+        let extension = [&global[..], b"local\0lfs.extension.x.clean\0"].concat();
+        assert_eq!(untrusted_filters(&extension), [&b"lfs"[..]].into());
+        let own = [&global[..], b"worktree\0filter.a.b.clean\0"].concat();
+        assert_eq!(untrusted_filters(&own), [&b"a.b"[..], b"lfs"].into());
     }
 
     #[test]
