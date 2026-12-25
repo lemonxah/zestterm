@@ -2,7 +2,7 @@
 %{!?cargo_target:%global cargo_target target}
 
 Name:           zestterm
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        GPU terminal emulator
 
