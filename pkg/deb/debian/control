@@ -1,0 +1,43 @@
+Source: zestterm
+Section: x11
+Priority: optional
+Maintainer: lemonxah <lemonxah@users.noreply.github.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ rustc (>= 1.91) | rustc-1.97,
+ cargo (>= 1.91) | cargo-1.97,
+ build-essential,
+ pkgconf | pkg-config,
+ libinput-dev,
+ libseat-dev,
+ libudev-dev,
+ libxkbcommon-dev,
+Standards-Version: 4.7.0
+Homepage: https://github.com/lemonxah/zestterm
+Rules-Requires-Root: no
+
+Package: zestterm
+Architecture: amd64
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ fontconfig,
+ libegl1,
+ libvulkan1,
+ libwayland-client0,
+ libwayland-egl1,
+ libx11-6,
+ libx11-xcb1,
+ libxcb1,
+ libxfixes3,
+ libxi6,
+ libxkbcommon-x11-0,
+ mesa-vulkan-drivers | libgl1-mesa-dri,
+Recommends:
+ git,
+ libnotify-bin,
+ xdg-utils,
+Description: GPU terminal emulator
+ A terminal emulator drawn with the GPU. It has tabs, split panes, sessions
+ that keep running without a window, images, vim motions, themes and a status
+ line. zestterm-tty shows the same terminal on a text console without a desktop.

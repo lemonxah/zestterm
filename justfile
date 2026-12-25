@@ -18,16 +18,14 @@ build:
 
 [doc("Build and install locally")]
 install: build
-    sudo install -Dm755 target/release/zestterm /usr/bin/zestterm
-    sudo install -Dm755 target/release/zestterm-tty /usr/bin/zestterm-tty
-    sudo install -Dm644 zestterm.desktop /usr/share/applications/zestterm.desktop
-    sudo install -Dm644 zestterm.svg /usr/share/icons/hicolor/scalable/apps/zestterm.svg
+    sudo pkg/stage.sh /usr
     -sudo update-desktop-database -q /usr/share/applications
     -sudo gtk-update-icon-cache -q /usr/share/icons/hicolor
     @echo "Installed"
 
 [doc("Remove the installed files")]
 uninstall:
+    sudo rm -rf /usr/share/zestterm /usr/share/doc/zestterm
     sudo rm -f /usr/bin/zestterm /usr/bin/zestterm-tty /etc/profile.d/zestterm-tty.sh /usr/share/applications/zestterm.desktop /usr/share/icons/hicolor/scalable/apps/zestterm.svg
     -sudo update-desktop-database -q /usr/share/applications
     @echo "Uninstalled"
@@ -41,3 +39,19 @@ tty-default: install
 tty-default-off:
     sudo rm -f /etc/profile.d/zestterm-tty.sh
     @echo "Text consoles are back to normal"
+
+[doc("Release a version: just release [--alpha | --beta] [VERSION] [--dry-run]")]
+release *args:
+    @pkg/release.sh {{args}}
+
+[doc("Upload the released version to the Ubuntu PPA: just ppa [--rev N] [--no-upload] [--dry-run]")]
+ppa *args:
+    @pkg/deb/release-ppa.sh {{args}}
+
+[doc("Push the released version to the AUR, which just release already does for stable versions: just aur [--build] [--no-push]")]
+aur *args:
+    @pkg/arch/release-aur.sh {{args}}
+
+[doc("Build every package in containers: target/packages")]
+packages:
+    pkg/build-all.sh

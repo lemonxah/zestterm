@@ -157,11 +157,6 @@ pub fn run(command: &[String]) -> Result<(), TtyError> {
         return Ok(());
     };
     eprintln!("\n{message}\nzestterm: this is the normal Linux console again");
-    if !crate::sessions::waiting().is_empty() {
-        eprintln!(
-            "zestterm: your shells are still running. Get them back with: zestterm-tty --attach"
-        );
-    }
     if is_session_leader() {
         return Err(plain_shell());
     }

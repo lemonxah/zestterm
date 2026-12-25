@@ -8,7 +8,7 @@ mod screen;
 mod seat;
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -133,8 +133,6 @@ struct Console {
     listener: Option<Listener>,
     question: Option<Question>,
     approved: Option<Request>,
-    starts: VecDeque<Start>,
-    farewell: Option<String>,
 }
 
 fn open_input(session: &Session) -> Result<Libinput, TtyError> {
@@ -170,7 +168,7 @@ impl Console {
     fn start(
         &mut self,
         index: usize,
-        start: Start,
+        command: Vec<String>,
         config_error: Option<String>,
     ) -> Result<(), AppError> {
         let current = self.panels.iter().find_map(|panel| panel.app.as_ref());
@@ -190,6 +188,10 @@ impl Console {
         let renderer = Renderer::for_console(&self.gpu, width, height, scale, settings.clone());
         let waker = self.waker.clone();
         let copied = Some(self.copied.clone());
+        let start = Start::Run {
+            command,
+            name: None,
+        };
         let mut app = App::new(start, settings, config_error, waker, copied);
         app.start(renderer, Host::Console(panel.wanted.clone()))?;
         app.focus(index == self.focus && self.active);
@@ -265,8 +267,7 @@ impl Console {
         let message = failure.map(|error| format!("could not save the screen layout: {error}"));
         for index in 0..self.panels.len() {
             if self.panels[index].app.is_none() {
-                let start = self.next_start();
-                self.start(index, start, self.config_error.clone())?;
+                self.start(index, Vec::new(), self.config_error.clone())?;
             }
         }
         let modifiers = self.keyboard.modifiers();
@@ -321,7 +322,7 @@ impl Console {
         let added = self.add_panels();
         for index in 0..self.panels.len() {
             if added.contains(&index) {
-                self.start(index, Start::shell(), None)?;
+                self.start(index, Vec::new(), None)?;
             } else {
                 self.fit(index);
             }
@@ -403,7 +404,7 @@ impl Console {
             }
         }
         if self.panels[index].app.is_none() {
-            self.start(index, Start::shell(), None)?;
+            self.start(index, Vec::new(), None)?;
         }
         let modifiers = self.keyboard.modifiers();
         if let Some(app) = &mut self.panels[index].app {
@@ -510,29 +511,10 @@ impl Console {
     }
 
     fn wake(&mut self) -> bool {
-        let mut apps: Vec<&mut App> = self
-            .panels
+        self.panels
             .iter_mut()
             .filter_map(|panel| panel.app.as_mut())
-            .collect();
-        let Some(ended) = apps.iter_mut().position(|app| !app.wake()) else {
-            return true;
-        };
-        match apps[ended].farewell() {
-            Ok(Some(message)) => self.farewell = Some(message),
-            Ok(None) => {}
-            Err(error) => self.farewell = Some(error.to_string()),
-        }
-        if let Some(leave) = apps[ended].leaving() {
-            for app in apps {
-                app.leave(leave);
-            }
-        }
-        false
-    }
-
-    fn next_start(&mut self) -> Start {
-        self.starts.pop_front().unwrap_or_else(Start::shell)
+            .all(App::wake)
     }
 
     fn key(&mut self, code: u32, pressed: bool) -> Result<(), AppError> {
@@ -1003,7 +985,7 @@ impl Console {
 }
 
 pub fn run(
-    starts: Vec<Start>,
+    command: Vec<String>,
     arrange: bool,
     settings: Settings,
     config_error: Option<String>,
@@ -1057,8 +1039,6 @@ pub fn run(
         listener,
         question: None,
         approved: None,
-        starts: starts.into(),
-        farewell: None,
     };
     console.add_panels();
     let chosen = &console.settings.config.tty.monitor;
@@ -1073,26 +1053,17 @@ pub fn run(
         });
     console.focus = start.unwrap_or(0);
     console.warp_pointer();
-    let only_one = matches!(
-        console.starts.front(),
-        Some(Start::Run { command, .. }) if !command.is_empty()
-    );
+    let only_one = !command.is_empty();
     let ask = arrange || saved.is_none();
     if ask && !only_one && console.panels.len() > 1 {
         console.begin_arranging();
-    } else {
-        let start = console.next_start();
-        console.start(console.focus, start, config_error)?;
-        for index in 0..console.panels.len() {
-            if !only_one && index != console.focus {
-                let start = console.next_start();
-                console.start(index, start, None)?;
-            }
+        return console.run(wake.as_raw_fd(), &watchdog);
+    }
+    console.start(console.focus, command, config_error)?;
+    for index in 0..console.panels.len() {
+        if !only_one && index != console.focus {
+            console.start(index, Vec::new(), None)?;
         }
     }
-    let result = console.run(wake.as_raw_fd(), &watchdog);
-    if let Some(message) = console.farewell.take() {
-        eprintln!("zestterm: {message}");
-    }
-    result
+    console.run(wake.as_raw_fd(), &watchdog)
 }

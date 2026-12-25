@@ -1,9 +1,9 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
@@ -15,7 +15,11 @@ use thiserror::Error;
 
 pub static EXTRA: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
 
-const FOREIGN: [&str; 14] = [
+const FOREIGN: [&str; 18] = [
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
     "KITTY_WINDOW_ID",
     "KITTY_PID",
     "KITTY_PUBLIC_KEY",
@@ -68,6 +72,11 @@ pub struct Launch {
     environment: Vec<(OsString, OsString)>,
 }
 
+fn outside(paths: &OsStr, bundle: &Path) -> OsString {
+    let kept = std::env::split_paths(paths).filter(|path| !path.starts_with(bundle));
+    std::env::join_paths(kept).unwrap_or_default()
+}
+
 impl Launch {
     pub fn new(program: &[String], directory: Option<PathBuf>) -> Self {
         let program = if program.is_empty() {
@@ -82,6 +91,14 @@ impl Launch {
         let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
             .filter(|(name, _)| FOREIGN.iter().all(|foreign| name != foreign))
             .collect();
+        if let Some(bundle) = std::env::var_os("APPDIR").filter(|bundle| !bundle.is_empty()) {
+            environment.retain_mut(|(name, value)| {
+                if name == "LD_LIBRARY_PATH" {
+                    *value = outside(value, Path::new(&bundle));
+                }
+                !value.is_empty() || name != "LD_LIBRARY_PATH"
+            });
+        }
         environment.push(("TERM".into(), "xterm-256color".into()));
         for (name, value) in EXTRA.get().into_iter().flatten() {
             environment.push((name.into(), value.clone()));
@@ -317,6 +334,14 @@ mod tests {
         }
         let seen = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
         panic!("{text:?} is not in {seen:?}");
+    }
+
+    #[test]
+    fn shells_do_not_get_the_library_paths_of_an_appimage() {
+        let bundle = Path::new("/tmp/.mount_a");
+        let kept = |paths: &str| outside(paths.as_ref(), bundle);
+        assert_eq!(kept("/tmp/.mount_a/usr/lib/x"), "");
+        assert_eq!(kept("/opt/lib:/tmp/.mount_a/usr/lib/x:/b"), "/opt/lib:/b");
     }
 
     #[test]

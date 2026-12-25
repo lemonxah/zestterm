@@ -1,0 +1,61 @@
+pkgname=zestterm-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc="GPU terminal emulator with tabs, panes, detachable sessions and a mode for text consoles (git version)"
+arch=('x86_64')
+url="https://github.com/lemonxah/zestterm"
+license=('MIT')
+options=('!lto' '!debug')
+depends=(
+  'fontconfig'
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libglvnd'
+  'libinput'
+  'libx11'
+  'libxcb'
+  'libxfixes'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'seatd'
+  'systemd-libs'
+  'ttf-font'
+  'vulkan-icd-loader'
+  'wayland'
+)
+optdepends=(
+  'git: repository state in the status line'
+  'libnotify: notifications from programs in the terminal'
+  'xdg-utils: open links'
+)
+makedepends=('cargo' 'git' 'pkgconf')
+provides=('zestterm')
+conflicts=('zestterm')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  pkg/stage.sh "$pkgdir/usr" target/release
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

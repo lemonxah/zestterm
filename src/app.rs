@@ -206,7 +206,7 @@ impl App {
             }
             Start::Run { command, name } => {
                 let config = &self.settings.config;
-                if config.sessions.enabled {
+                if config.sessions.enabled && self.copied.is_none() {
                     let keep = config.sessions.keep_lost;
                     match sessions::start(name.as_deref(), keep, self.waker.clone()) {
                         Ok((link, _)) => self.link = Some(link),
@@ -713,7 +713,12 @@ impl App {
             self.leave = Some(Leave::Detach);
             (self.waker)();
         } else {
-            self.notice = Some("this window cannot detach".into());
+            let who = if self.copied.is_some() {
+                "zestterm-tty"
+            } else {
+                "this window"
+            };
+            self.notice = Some(format!("{who} cannot detach"));
         }
     }
 
@@ -722,13 +727,8 @@ impl App {
         self.leave(if detach { Leave::Detach } else { Leave::End });
     }
 
-    pub fn leave(&mut self, leave: Leave) {
+    fn leave(&mut self, leave: Leave) {
         self.leave.get_or_insert(leave);
-    }
-
-    #[cfg_attr(not(feature = "tty"), allow(dead_code))]
-    pub fn leaving(&self) -> Option<Leave> {
-        self.leave
     }
 
     pub fn farewell(&self) -> Result<Option<String>, SessionError> {

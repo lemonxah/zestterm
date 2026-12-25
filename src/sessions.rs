@@ -29,6 +29,9 @@ pub enum SessionError {
     BadName,
     #[error("could not reach the session: {0}")]
     System(#[from] io::Error),
+    #[cfg_attr(not(feature = "tty"), allow(dead_code))]
+    #[error("zestterm-tty has no sessions. Open them in a window with: zestterm --attach")]
+    OnConsole,
     #[error("the session ended unexpectedly")]
     Lost,
 }
@@ -166,11 +169,11 @@ pub fn pick(name: Option<&str>) -> Result<Found, SessionError> {
         .ok_or(SessionError::NoneDetached)
 }
 
-pub fn run_its_own_build(found: &Found, mode: &str) -> SessionError {
+pub fn run_its_own_build(found: &Found) -> SessionError {
     let program = format!("/proc/{}/exe", found.pid);
     let error = Command::new(program)
         .arg0("zestterm")
-        .args([mode, "--attach", &found.name])
+        .args(["--attach", &found.name])
         .exec();
     SessionError::System(error)
 }
@@ -231,9 +234,17 @@ fn first_client() -> io::Result<UnixStream> {
     Ok(UnixStream::from(first))
 }
 
+fn in_appimage() -> bool {
+    let root = std::env::var_os("APPDIR").filter(|root| !root.is_empty());
+    root.zip(std::env::current_exe().ok())
+        .is_some_and(|(root, program)| program.starts_with(root))
+}
+
 pub fn serve(arguments: &[String]) -> ExitCode {
+    if !in_appimage() {
+        unsafe { libc::close_range(3, libc::c_uint::MAX, 0) };
+    }
     unsafe {
-        libc::close_range(3, libc::c_uint::MAX, 0);
         libc::setsid();
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }

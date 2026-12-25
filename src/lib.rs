@@ -72,39 +72,41 @@ fn load_settings() -> (Settings, Option<String>) {
 
 const ATTACH: &str = "--attach";
 const NAMED: &str = "--session";
-const ON_DESKTOP: &str = "--window";
-const ON_CONSOLE: &str = "--tty";
 
-fn attach_to(name: Option<&str>, mode: &str) -> Result<Start, AppError> {
+fn attach_to(name: Option<&str>) -> Result<Start, AppError> {
     let found = sessions::pick(name)?;
     if found.info.is_none() {
-        return Err(sessions::run_its_own_build(&found, mode).into());
+        return Err(sessions::run_its_own_build(&found).into());
     }
     Ok(Start::Attach(found.name))
 }
 
-fn what_to_start(mut arguments: Vec<String>, mode: &str) -> Result<Start, AppError> {
+fn what_to_start(mut arguments: Vec<String>) -> Result<Start, AppError> {
     let mut name = None;
     match arguments.first().map(String::as_str) {
-        Some(ATTACH) => return attach_to(arguments.get(1).map(String::as_str), mode),
+        Some(ATTACH) => return attach_to(arguments.get(1).map(String::as_str)),
         Some(NAMED) => {
             let wanted = arguments.get(1).cloned().unwrap_or_default();
             sessions::check_name(&wanted)?;
             if sessions::exists(&wanted) {
-                return attach_to(Some(&wanted), mode);
+                return attach_to(Some(&wanted));
             }
             name = Some(wanted);
             arguments.drain(..2);
         }
         _ => {}
     }
-    if arguments.first().is_some_and(|a| a == "-e") {
-        arguments.remove(0);
-    }
     Ok(Start::Run {
-        command: arguments,
+        command: without_flag(arguments),
         name,
     })
+}
+
+fn without_flag(mut command: Vec<String>) -> Vec<String> {
+    if command.first().is_some_and(|a| a == "-e") {
+        command.remove(0);
+    }
+    command
 }
 
 fn on_console(mut arguments: Vec<String>) -> Result<ExitCode, AppError> {
@@ -117,7 +119,7 @@ fn on_console(mut arguments: Vec<String>) -> Result<ExitCode, AppError> {
         }
         if arguments.first().is_none_or(|a| a != tty::guard::INNER) {
             if arguments.first().is_some_and(|a| a == ATTACH || a == NAMED) {
-                what_to_start(arguments.clone(), ON_CONSOLE)?;
+                return Err(SessionError::OnConsole.into());
             }
             tty::guard::run(&arguments)?;
             return Ok(ExitCode::SUCCESS);
@@ -128,12 +130,7 @@ fn on_console(mut arguments: Vec<String>) -> Result<ExitCode, AppError> {
         if arrange {
             arguments.remove(0);
         }
-        let starts = if arguments == [ATTACH] {
-            sessions::waiting().into_iter().map(Start::Attach).collect()
-        } else {
-            vec![what_to_start(arguments, ON_CONSOLE)?]
-        };
-        tty::run(starts, arrange, settings, config_error)?;
+        tty::run(without_flag(arguments), arrange, settings, config_error)?;
         Ok(ExitCode::SUCCESS)
     }
     #[cfg(not(all(target_os = "linux", feature = "tty")))]
@@ -147,7 +144,7 @@ fn on_desktop(arguments: Vec<String>) -> Result<ExitCode, AppError> {
     if !has_desktop() {
         return Err(AppError::NoDesktop);
     }
-    let start = what_to_start(arguments, ON_DESKTOP)?;
+    let start = what_to_start(arguments)?;
     let (settings, config_error) = load_settings();
     window::run(start, settings, config_error)?;
     Ok(ExitCode::SUCCESS)
@@ -179,17 +176,13 @@ fn start(console: bool) -> Result<ExitCode, AppError> {
             return Ok(ExitCode::SUCCESS);
         }
         Some(sessions::SERVE) => return Ok(sessions::serve(&arguments[1..])),
-        Some(ON_DESKTOP) => {
-            arguments.remove(0);
-            return on_desktop(arguments);
-        }
         _ => {}
     }
     if console {
         return on_console(arguments);
     }
     match first {
-        Some(ON_CONSOLE) => {
+        Some("--tty") => {
             arguments.remove(0);
             on_console(arguments)
         }
