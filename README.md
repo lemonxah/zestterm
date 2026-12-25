@@ -30,7 +30,7 @@ Packages are built for each release and attached to the [releases page](https://
 
 | System | How |
 | --- | --- |
-| Debian 12, Ubuntu 24.04 and newer | `sudo apt install ./zestterm_*-debian12_amd64.deb` |
+| Debian 12, Ubuntu 22.04 and newer | `sudo apt install ./zestterm_*-debian12_amd64.deb` |
 | Debian 13 and newer | `sudo apt install ./zestterm_*-debian13_amd64.deb` |
 | Fedora | `sudo dnf install ./zestterm-*.rpm` |
 | Arch | The [`zestterm`](https://aur.archlinux.org/packages/zestterm) AUR package, or `makepkg -si` in `pkg/arch/zestterm-git` for the latest code |
