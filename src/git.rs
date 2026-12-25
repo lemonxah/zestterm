@@ -228,6 +228,7 @@ impl Git {
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Output;
     use std::sync::Arc;
 
     struct Scratch(PathBuf);
@@ -243,14 +244,18 @@ mod tests {
             scratch
         }
 
-        fn git(&self, args: &[&str]) {
-            let output = Command::new("git")
+        fn run(&self, args: &[&str]) -> Output {
+            Command::new("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .current_dir(&self.0)
                 .output()
-                .unwrap();
+                .unwrap()
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = self.run(args);
             assert!(output.status.success(), "git {args:?}: {output:?}");
         }
 
@@ -332,12 +337,7 @@ mod tests {
         scratch.git(&["checkout", "-q", "trunk"]);
         scratch.write("a", "3");
         scratch.git(&["commit", "-q", "-a", "-m", "three"]);
-        let merge = Command::new("git")
-            .args(["merge", "-q", "other"])
-            .current_dir(&scratch.0)
-            .output()
-            .unwrap();
-        assert!(!merge.status.success());
+        assert!(!scratch.run(&["merge", "-q", "other"]).status.success());
         let repository = read(&scratch.0).unwrap();
         assert_eq!(repository.operation, Some("merge"));
         assert_eq!(repository.conflicts, 1);

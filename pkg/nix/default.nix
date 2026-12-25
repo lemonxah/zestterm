@@ -4,7 +4,9 @@
   rustPlatform,
   pkg-config,
   patchelf,
+  dejavu_fonts,
   desktop-file-utils,
+  fontconfig,
   gitMinimal,
   libGL,
   libinput,
@@ -13,6 +15,7 @@
   libxfixes,
   libxi,
   libxkbcommon,
+  makeFontsConf,
   seatd,
   udev,
   vulkan-loader,
@@ -64,7 +67,11 @@ rustPlatform.buildRustPackage {
     patchelf
   ];
   buildInputs = runtime;
-  nativeCheckInputs = [ gitMinimal ];
+  nativeCheckInputs = [
+    fontconfig
+    gitMinimal
+  ];
+  env.FONTCONFIG_FILE = makeFontsConf { fontDirectories = [ dejavu_fonts ]; };
   nativeInstallCheckInputs = [ desktop-file-utils ];
 
   installPhase = ''

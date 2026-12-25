@@ -31,6 +31,7 @@ Requires:       libwayland-client
 Requires:       libwayland-egl
 Requires:       libglvnd-egl
 Requires:       vulkan-loader
+Recommends:     default-fonts-core-mono
 Recommends:     mesa-vulkan-drivers
 Recommends:     git-core
 Recommends:     libnotify
