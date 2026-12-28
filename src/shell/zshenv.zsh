@@ -20,6 +20,26 @@ if [[ -o interactive ]]; then
     _zestterm-line end
   }
 
+  _zestterm-wrap() {
+    zle "_zestterm-$WIDGET" -f nolast -N -- "$@"
+    if [[ $WIDGET == zle-line-finish ]]; then
+      _zestterm-finish
+    else
+      _zestterm-redraw
+    fi
+  }
+
+  _zestterm-hook() {
+    local -a hooks
+    zstyle -a zle-$1 widgets hooks
+    if (( $#hooks )) && [[ ${widgets[zle-$1]-user:azhw:zle-$1} != user:azhw:zle-$1 ]]; then
+      zle -A zle-$1 _zestterm-zle-$1
+      zle -N zle-$1 _zestterm-wrap
+    else
+      add-zle-hook-widget $1 $2
+    fi
+  }
+
   _zestterm-edit() {
     emulate -L zsh
     local edit outcome=refused
@@ -54,9 +74,9 @@ if [[ -o interactive ]]; then
     for keymap in emacs viins vicmd; do
       bindkey -M $keymap '\e[7877~' _zestterm-edit
     done
-    add-zle-hook-widget line-init _zestterm-redraw
-    add-zle-hook-widget line-pre-redraw _zestterm-redraw
-    add-zle-hook-widget line-finish _zestterm-finish
+    _zestterm-hook line-init _zestterm-redraw
+    _zestterm-hook line-pre-redraw _zestterm-redraw
+    _zestterm-hook line-finish _zestterm-finish
   }
 
   typeset -ga precmd_functions

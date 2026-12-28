@@ -435,6 +435,32 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_zsh_hooks_run_once() {
+        let rc = r#"
+            PROMPT='a "b" $ '
+            autoload -Uz add-zle-hook-widget
+            for hook in line-init line-pre-redraw line-finish; do
+                eval "count-$hook() { (( ++calls[$hook] )) }"
+                eval "wrap-$hook() { zle saved-$hook -- \"\$@\" }"
+                zle -N count-$hook
+                add-zle-hook-widget $hook count-$hook
+                zle -A zle-$hook saved-$hook
+                zle -N zle-$hook wrap-$hook
+            done
+            typeset -A calls
+        "#;
+        let Some(mut zsh) = Shell::start("wrapped", &["/usr/bin/zsh"], 80, rc) else {
+            return;
+        };
+        zsh.shows("b\" $");
+        zsh.edit("echo one two", "ciwthree", "echo one three");
+        zsh.pane.send(vec![0x15]);
+        zsh.pane.send(b"echo \"<$calls[line-finish]>\"\r".to_vec());
+        zsh.shows("<1>");
+        assert!(!zsh.screen().contains("nested"), "{}", zsh.screen());
+    }
+
+    #[test]
     fn vi_mode_edits_the_command_line_of_bash() {
         let program = ["/usr/bin/bash", "--norc", "--noprofile"];
         let Some(mut bash) = Shell::start("bash", &program, 80, "") else {

@@ -2,10 +2,13 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 const ZSHENV: &str = include_str!("shell/zshenv.zsh");
+static WRITING: Mutex<()> = Mutex::new(());
 
 fn write(folder: &Path) -> io::Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
