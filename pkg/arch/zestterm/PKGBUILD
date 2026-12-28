@@ -1,6 +1,6 @@
 pkgname=zestterm
-pkgver=0.1.5
-_tag=v0.1.5
+pkgver=0.1.6
+_tag=v0.1.6
 pkgrel=1
 pkgdesc="GPU terminal emulator with tabs, panes, detachable sessions and a mode for text consoles"
 arch=('x86_64')
