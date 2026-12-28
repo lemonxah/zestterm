@@ -297,7 +297,8 @@ mod tests {
             let name = format!("zestterm-{name}-{}", std::process::id());
             let home = std::env::temp_dir().join(name);
             std::fs::create_dir_all(&home).unwrap();
-            std::fs::write(home.join(".zshenv"), "FROM_ZSHENV=yes\n").unwrap();
+            let env = "FROM_ZSHENV=yes\nunsetopt global_rcs\n";
+            std::fs::write(home.join(".zshenv"), env).unwrap();
             std::fs::write(home.join(".zshrc"), rc).unwrap();
             let size = GridSize {
                 cols,
