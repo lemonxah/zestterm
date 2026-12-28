@@ -1,4 +1,6 @@
+mod animate;
 mod app;
+mod clock;
 mod config;
 mod font;
 mod git;
@@ -15,8 +17,10 @@ mod render;
 mod server;
 mod session;
 mod sessions;
+mod shell;
 mod status;
 mod theme;
+mod trail;
 #[cfg(all(target_os = "linux", feature = "tty"))]
 mod tty;
 mod window;

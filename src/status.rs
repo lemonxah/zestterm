@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use zestterm_vt::{Terminal, ViMode};
 
-use crate::config::{Segment, StatusConfig};
+use crate::clock;
+use crate::config::{DirectoryStyle, Segment, StatusConfig};
 use crate::git::Repository;
 use crate::process;
 use crate::theme::{Rgba, Theme};
@@ -49,8 +50,17 @@ pub struct Context<'a> {
     pub notice: Option<&'a str>,
 }
 
-fn shorten(path: &Path) -> String {
+fn shorten(path: &Path, style: DirectoryStyle) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    if style == DirectoryStyle::Full {
+        return path.display().to_string();
+    }
+    if style == DirectoryStyle::Name
+        && home.as_deref() != Some(path)
+        && let Some(name) = path.file_name()
+    {
+        return name.display().to_string();
+    }
     if let Some(rest) = home.and_then(|home| path.strip_prefix(home).ok()) {
         return if rest.as_os_str().is_empty() {
             "~".into()
@@ -94,7 +104,7 @@ fn tabs(labels: &[TabLabel], theme: &Theme) -> Vec<Span> {
     labels.collect()
 }
 
-fn git(repository: &Repository, theme: &Theme) -> Vec<Span> {
+fn git(repository: &Repository, theme: &Theme, with_counts: bool) -> Vec<Span> {
     let [_, _, green, yellow, _, purple, ..] = theme.palette;
     let mut head: String = repository.head.chars().take(LONGEST_BRANCH).collect();
     if head.len() < repository.head.len() {
@@ -103,6 +113,9 @@ fn git(repository: &Repository, theme: &Theme) -> Vec<Span> {
     let mut spans = vec![plain(format!(" {head} "), purple)];
     if let Some(operation) = repository.operation {
         spans.push(plain(format!("{operation} "), yellow));
+    }
+    if !with_counts {
+        return spans;
     }
     let counts = [
         ('↑', repository.ahead, theme.status_muted),
@@ -127,7 +140,9 @@ impl Context<'_> {
         match segment {
             Segment::Mode | Segment::Git | Segment::Tabs => None,
             Segment::Session => self.session.map(str::to_owned),
-            Segment::Directory => self.directory.map(shorten),
+            Segment::Directory => self
+                .directory
+                .map(|path| shorten(path, self.config.directory_style)),
             Segment::Process => process::name(self.foreground?),
             Segment::Title => Some(terminal.title().to_owned()),
             Segment::Pending => Some(self.vi?.pending()),
@@ -151,6 +166,11 @@ impl Context<'_> {
                 (offset > 0).then(|| format!("↑{offset}"))
             }
             Segment::Size => Some(format!("{}×{}", terminal.cols(), terminal.rows())),
+            Segment::User => Some(process::user().to_owned()),
+            Segment::Host => Some(process::host().to_owned()),
+            Segment::Date => Some(clock::now(&self.config.date_format)),
+            Segment::Clock => Some(clock::now(&self.config.clock_format)),
+            Segment::Text => Some(self.config.text.clone()),
         }
         .filter(|text| !text.is_empty())
     }
@@ -165,7 +185,7 @@ impl Context<'_> {
         let color = match label {
             "INSERT" => theme.mode_insert,
             "NORMAL" => theme.mode_normal,
-            "SEARCH" | "PREFIX" => theme.mode_search,
+            "SEARCH" | "COMMAND" | "PREFIX" => theme.mode_search,
             _ => theme.mode_visual,
         };
         Span {
@@ -187,9 +207,9 @@ impl Context<'_> {
                     shown.then(|| self.mode()).into_iter().collect()
                 }
                 Segment::Tabs => tabs(self.tabs, self.theme),
-                Segment::Git => self
-                    .git
-                    .map_or_else(Vec::new, |repository| git(repository, self.theme)),
+                Segment::Git => self.git.map_or_else(Vec::new, |repository| {
+                    git(repository, self.theme, self.config.git_counts)
+                }),
                 _ => {
                     let color = if *segment == strong {
                         self.theme.status_foreground
@@ -231,8 +251,21 @@ mod tests {
     use super::*;
 
     fn shown(repository: &Repository) -> String {
-        let spans = git(repository, &Theme::default());
+        let spans = git(repository, &Theme::default(), true);
         spans.into_iter().map(|span| span.text).collect()
+    }
+
+    #[test]
+    fn folders_are_written_in_three_ways() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let inside = home.join("git/zestterm");
+        let full = inside.display().to_string();
+        assert_eq!(shorten(&inside, DirectoryStyle::Home), "~/git/zestterm");
+        assert_eq!(shorten(&inside, DirectoryStyle::Name), "zestterm");
+        assert_eq!(shorten(&inside, DirectoryStyle::Full), full);
+        assert_eq!(shorten(&home, DirectoryStyle::Home), "~");
+        assert_eq!(shorten(&home, DirectoryStyle::Name), "~");
+        assert_eq!(shorten(Path::new("/"), DirectoryStyle::Name), "/");
     }
 
     #[test]
@@ -247,6 +280,9 @@ mod tests {
         repository.conflicts = 2;
         repository.untracked = 12;
         assert_eq!(shown(&repository), " main rebase ↑1 !2 ?12 ");
+        let short = git(&repository, &Theme::default(), false);
+        let short: String = short.into_iter().map(|span| span.text).collect();
+        assert_eq!(short, " main rebase ");
     }
 
     #[test]

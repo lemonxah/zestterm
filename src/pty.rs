@@ -13,6 +13,8 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::shell;
+
 pub static EXTRA: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
 
 const FOREIGN: [&str; 18] = [
@@ -115,6 +117,30 @@ impl Launch {
             directory,
             environment,
         }
+    }
+
+    pub fn integrate(&mut self) {
+        let program = self.program.first().map(Path::new);
+        if program.and_then(Path::file_name) != Some(OsStr::new("zsh")) {
+            return;
+        }
+        let Some(folder) = shell::zsh_folder() else {
+            return;
+        };
+        if let Some((name, _)) = self
+            .environment
+            .iter_mut()
+            .find(|(name, _)| name == "ZDOTDIR")
+        {
+            *name = "ZESTTERM_ZDOTDIR".into();
+        }
+        self.environment.push(("ZDOTDIR".into(), folder.into()));
+    }
+
+    #[cfg(test)]
+    pub fn set(&mut self, name: &str, value: impl Into<OsString>) {
+        self.environment.retain(|(known, _)| known != name);
+        self.environment.push((name.into(), value.into()));
     }
 
     fn command(&self) -> CommandBuilder {

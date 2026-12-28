@@ -79,6 +79,7 @@ pub enum Event {
     Copy { primary: bool, text: String },
     ReadClipboard { primary: bool },
     Notify { title: String, body: String },
+    LineEdited(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +191,7 @@ struct Screen {
     joinable: bool,
     graphics: [Graphics; 2],
     sixel_scrolling: bool,
+    line: Option<(usize, usize)>,
 }
 
 impl Terminal {
@@ -225,6 +227,7 @@ impl Terminal {
                 joinable: false,
                 graphics: Default::default(),
                 sixel_scrolling: true,
+                line: None,
             },
         }
     }
@@ -273,10 +276,14 @@ impl Terminal {
     }
 
     pub fn images(&self, cell: (f32, f32)) -> Vec<ImageView> {
+        self.images_from(self.view_top(), self.rows(), cell)
+    }
+
+    pub fn images_from(&self, top: usize, rows: usize, cell: (f32, f32)) -> Vec<ImageView> {
         let screen = &self.screen;
         let graphics = &screen.graphics[usize::from(screen.on_alt)];
-        let size = (screen.cols, screen.rows);
-        graphics.views(self.visible_rows(), self.view_top() as i64, size, cell)
+        let lines = (top..top + rows).map_while(|line| self.line(line));
+        graphics.views(lines, top as i64, (screen.cols, rows), cell)
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
@@ -409,6 +416,14 @@ impl Terminal {
 
     pub fn cursor_position(&self) -> (usize, usize) {
         (self.screen.cursor.col, self.screen.cursor.row)
+    }
+
+    pub fn reports_line(&self) -> bool {
+        self.screen.line.is_some()
+    }
+
+    pub(crate) fn reported_line(&self) -> Option<(usize, usize)> {
+        self.screen.line
     }
 
     pub fn cursor(&self) -> Option<CursorView> {
@@ -1313,6 +1328,17 @@ impl Screen {
         self.titles.clear();
         self.graphics = Default::default();
         self.sixel_scrolling = true;
+        self.line = None;
+    }
+
+    fn line_report(&mut self, value: &str) {
+        let mut fields = value.split(';');
+        let kind = fields.next();
+        let mut number = || fields.next()?.parse().ok();
+        self.line = number().zip(number()).filter(|_| kind != Some("end"));
+        if matches!(kind, Some("edited" | "refused")) {
+            self.events.push(Event::LineEdited(kind == Some("edited")));
+        }
     }
 
     fn device_status(&mut self, private: u8, code: u16) {
@@ -1660,6 +1686,7 @@ impl Perform for Screen {
                 let advance = self.image_store().iterm(value, cursor);
                 self.after_image(advance, true);
             }
+            "7877" => self.line_report(value),
             "104" if value.is_empty() => self.overrides.palette.clear(),
             "104" => {
                 for index in value.split(';').filter_map(|i| i.parse().ok()) {

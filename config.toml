@@ -1,6 +1,7 @@
 theme = ""
 prefix = "ctrl+a"
 shell = []
+shell_integration = true
 scrollback = 10000
 
 [window]
@@ -22,11 +23,26 @@ blink = true
 blink_interval = 500
 thickness = 2.0
 
+[animation]
+enabled = true
+cursor_trail = 400
+cursor_trail_start = 2
+cursor_fade = 200
+scroll = 200
+pane_focus = 250
+bell = 0
+
 [status]
 enabled = true
 position = "bottom"
 left = ["mode", "tabs", "directory", "git"]
 right = ["pending", "search", "scroll", "process", "size"]
+clock_format = "%H:%M"
+date_format = "%a %d %b"
+text = ""
+directory_style = "home"
+git_counts = true
+single_tab = false
 
 [sessions]
 enabled = true

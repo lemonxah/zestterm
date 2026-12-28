@@ -9,10 +9,11 @@ Early days: it runs a shell and full-screen programs such as nvim and htop, but 
 - Own escape sequence parser and screen model, in the separate `zestterm-vt` crate with no GUI code
 - True colour, wide characters, joined emoji, icon fonts, underline styles and colours
 - Scrollback, and rewrapping of long lines on resize
-- Vim motions, visual selection and search over the whole scrollback
+- Vim motions, visual selection and search over the whole scrollback, and vim changes on the command line
 - Mouse selection, clipboard, and Ctrl+click on links
 - Images with the kitty, sixel and iTerm2 protocols, and [our own](PROTOCOL.md)
 - Tabs, split panes, and sessions that keep running without a window
+- Animations for the cursor, scrolling, pane focus and the bell
 - Transparency, themes, a status line and rebindable keys, reloaded live when the files change
 - Mouse reporting, synchronized output, bracketed paste, hyperlinks, notifications and the kitty keyboard protocol
 - Text drawn with wgpu from a glyph atlas, with the shell read on its own thread
@@ -71,7 +72,33 @@ These follow the prefix, `Ctrl+A`. The status line shows `PREFIX` while it waits
 
 A click selects a pane or a tab, and dragging the line between panes resizes them. New tabs and panes start in the directory of the current one. A `!` on a tab means its bell rang.
 
-In vi mode: `h j k l w b e W B E ge 0 ^ $ gg G { } % f F t T ; , H M L`, `Ctrl+D/U/F/B/E/Y`, `zz zt zb`, counts, `/ ? n N * #`, `v V Ctrl+V`, `iw`, `o`, `y yy Y yiw`.
+### Vi mode
+
+| Keys | Action |
+| --- | --- |
+| `h j k l w b e W B E ge 0 ^ $ gg G { } % f F t T ; , H M L`, `Ctrl+D/U/F/B/E/Y` | Move. Counts work |
+| `zz zt zb` | Scroll the line to the middle, top or bottom |
+| `/ ? n N * #` | Search. Small letters also find capitals |
+| `v V Ctrl+V`, `o` | Select characters, lines or a block, go to the other end |
+| `y`, `yy`, `Y` | Copy, also to the clipboard |
+
+These change the command line of the shell:
+
+| Keys | Action |
+| --- | --- |
+| `c`, `d` | Change or delete, with a motion, a text object or a selection |
+| `cc dd C D S s x X`, `r`, `~` | As in vim |
+| `p P`, `u` | Put what was copied or deleted, undo |
+| `i a I A` | Leave vi mode with the shell cursor at that place |
+| `:s/old/new/` | Replace the first `old`. With `g` at the end every one, with `i` in capitals and small letters. `old` is plain text, not a pattern. Any sign can take the place of `/` |
+| `:q` | Leave vi mode |
+
+Text objects, after `y`, `c`, `d` or in a selection: `iw aw iW aW`, `i" a"` and the same with `'` and `` ` ``, `i( a( ib ab`, `i[ a[`, `i{ a{ iB aB`, `i< a<`. When the cursor is in front of the quotes or brackets, the next ones on the line are used.
+
+- zsh tells zestterm where the command line starts and ends. zestterm starts zsh with its own `ZDOTDIR` for this, which loads your files as usual. `shell_integration = false` turns that off. It applies to new shells
+- In bash and other shells, over ssh, and in a zsh without the integration, zestterm presses the arrow keys and Backspace instead. `:s` does not work there
+- Text above the command line and full-screen programs cannot be changed
+- `.` and `Ctrl+R` are missing
 
 ## Sessions
 
@@ -120,7 +147,41 @@ prefix = "ctrl+space"
 "prefix v" = "split-right"
 ```
 
-`[status]` sets what the status line shows on the `left` and `right`: `mode`, `tabs`, `session`, `directory`, `git`, `process`, `title`, `pending`, `search`, `scroll` and `size`.
+`[status]` sets what the status line shows on the `left` and `right`: `mode`, `tabs`, `session`, `directory`, `git`, `process`, `title`, `pending`, `search`, `scroll`, `size`, `user`, `host`, `date`, `clock` and `text`.
+
+| Setting | Meaning |
+| --- | --- |
+| `clock_format`, `date_format` | what `clock` and `date` show, in the format of `strftime` |
+| `text` | what `text` shows |
+| `directory_style` | `"home"` for `~/git/x`, `"full"` for `/home/me/git/x`, `"name"` for `x` |
+| `git_counts` | the counts after the branch |
+| `single_tab` | `tabs` also shows a tab that is the only one and has no name |
+
+`user` and `host` are those of this computer, also in an ssh session.
+
+`[animation]` sets how things move. Times are in milliseconds, up to 5000, and `0` turns one off. `enabled = false` turns all of them off:
+
+```toml
+[animation]
+enabled = true
+cursor_trail = 400
+cursor_trail_start = 2
+cursor_fade = 200
+scroll = 200
+pane_focus = 250
+bell = 0
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `cursor_trail` | how long the trail behind the cursor takes to catch up after a jump |
+| `cursor_trail_start` | the shortest jump that leaves a trail, in cells. Moving to another pane always does |
+| `cursor_fade` | how long a blinking cursor takes to fade in or out, at most `blink_interval` |
+| `scroll` | how long scrolling through the scrollback takes to settle. Long jumps move by one screen |
+| `pane_focus` | how long the border takes to move to another pane |
+| `bell` | how long a pane flashes when a program rings the bell |
+
+Full-screen programs such as nvim scroll by themselves, so `scroll` does not apply to them. Fading redraws the window about 16 times a second while the cursor blinks. `cursor_fade = 0` brings that back to twice a second.
 
 `git` shows the branch, or the commit when no branch is checked out, for the directory of the running program. After it come a stopped `rebase`, `merge`, `cherry-pick`, `revert` or `bisect`, and these counts when they are not zero:
 

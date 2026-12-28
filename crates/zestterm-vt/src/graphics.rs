@@ -84,6 +84,14 @@ pub struct ImageView {
 }
 
 impl ImageView {
+    pub fn clip(&mut self, area: [f32; 4]) -> bool {
+        let part = intersect(self.target, self.source, area);
+        if let Some((target, source)) = part {
+            (self.target, self.source) = (target, source);
+        }
+        part.is_some()
+    }
+
     fn continues(&self, serial: u64, z: i32, target: [f32; 4], source: [f32; 4]) -> bool {
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
         self.serial == serial

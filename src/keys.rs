@@ -420,6 +420,24 @@ pub fn vi_key(key: &Key<&str>, modifiers: ModifiersState) -> Option<ViKey> {
     })
 }
 
+pub fn vi_key_bytes(key: ViKey) -> Vec<u8> {
+    match key {
+        ViKey::Char(c) => c.to_string().into_bytes(),
+        ViKey::Ctrl(c) => vec![c as u8 & 0x1f],
+        ViKey::Enter => vec![b'\r'],
+        ViKey::Escape => vec![0x1b],
+        ViKey::Backspace => vec![0x7f],
+        ViKey::Left => b"\x1b[D".to_vec(),
+        ViKey::Right => b"\x1b[C".to_vec(),
+        ViKey::Up => b"\x1b[A".to_vec(),
+        ViKey::Down => b"\x1b[B".to_vec(),
+        ViKey::Home => b"\x1b[H".to_vec(),
+        ViKey::End => b"\x1b[F".to_vec(),
+        ViKey::PageUp => b"\x1b[5~".to_vec(),
+        ViKey::PageDown => b"\x1b[6~".to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

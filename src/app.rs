@@ -9,6 +9,7 @@ use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use zestterm_vt::{Event, MouseMode, Selection, Terminal, ViAction, clipboard_reply};
 
 use crate::AppError;
+use crate::animate::{self, FRAME, Focus, Motion, SHORTEST_FRAME};
 use crate::config::{OnClose, Segment, Settings, Watch};
 use crate::git::Git;
 use crate::host::{Copied, Host, Waker};
@@ -110,7 +111,10 @@ pub struct App {
     click: Option<Click>,
     blink_from: Instant,
     blinking: bool,
-    blink_phase: u128,
+    blink_at: Instant,
+    motion: Motion,
+    moving_until: Option<Instant>,
+    drawn_at: Instant,
     waker: Waker,
     git: Git,
     copied: Option<Copied>,
@@ -121,6 +125,7 @@ pub struct App {
     focused: bool,
     title: String,
     compact_at: Option<Instant>,
+    clock_at: Option<Instant>,
     held: HashSet<PhysicalKey>,
     under: Option<u32>,
     cell: CellAt,
@@ -164,7 +169,10 @@ impl App {
             click: None,
             blink_from: Instant::now(),
             blinking: false,
-            blink_phase: 0,
+            blink_at: Instant::now(),
+            motion: Motion::default(),
+            moving_until: None,
+            drawn_at: Instant::now(),
             git: Git::new(waker.clone()),
             waker,
             copied,
@@ -175,6 +183,7 @@ impl App {
             focused: true,
             title: String::new(),
             compact_at: None,
+            clock_at: None,
             held: HashSet::new(),
             under: None,
             cell: (0, 0),
@@ -239,7 +248,10 @@ impl App {
         let mut terminal = Terminal::new(size.cols, size.rows, scrollback);
         terminal.set_pixel_size(size.width, size.height);
         terminal.set_colors(colors);
-        let launch = Launch::new(program, directory);
+        let mut launch = Launch::new(program, directory);
+        if self.settings.config.shell_integration.0 {
+            launch.integrate();
+        }
         let id = self.next_pane;
         self.next_pane += 1;
         let session = match &self.link {
@@ -305,6 +317,7 @@ impl App {
         if let [only] = &list[..]
             && !only.zoomed
             && only.name.is_none()
+            && !self.settings.config.status.single_tab
         {
             return Vec::new();
         }
@@ -325,14 +338,23 @@ impl App {
             .collect()
     }
 
+    fn blink(&self, now: Instant) -> animate::Blink {
+        let config = &self.settings.config;
+        let fade = config.animation.time(config.animation.cursor_fade);
+        let interval = Duration::from_millis(config.cursor.blink_interval);
+        let elapsed = now.saturating_duration_since(self.blink_from);
+        animate::blink(elapsed, interval, fade)
+    }
+
     pub fn render(&mut self) -> bool {
+        let now = Instant::now();
         let shown = self.shown();
         let Some(active) = self.active() else {
             return false;
         };
         for (id, _) in &shown {
             if let Some(pane) = self.panes.get_mut(id)
-                && !pane.settle()
+                && !pane.settle(now, &self.settings.config.animation)
             {
                 return false;
             }
@@ -353,6 +375,7 @@ impl App {
             Prompt::Rename(name) => format!("rename tab: {name}▏"),
             Prompt::Close(_, program) => format!("{program} is running. Close it? y/n"),
         });
+        let blink = self.blink(now);
         let (Some(view), Some(tab)) = (self.view.as_mut(), self.tabs.tab()) else {
             return false;
         };
@@ -370,8 +393,6 @@ impl App {
         let config = &self.settings.config;
         let blinks = terminal.modes().cursor_blink.unwrap_or(config.cursor.blink);
         self.blinking = blinks && self.focused && pane.vi.is_none() && terminal.cursor().is_some();
-        let interval = u128::from(config.cursor.blink_interval);
-        let phase = self.blink_from.elapsed().as_millis() / interval;
         let searching = pane.vi.as_ref().is_some_and(|vi| vi.prompt().is_some());
         let status = (config.status.enabled || searching || prompt.is_some()).then(|| {
             status::Context {
@@ -391,17 +412,24 @@ impl App {
             }
             .build()
         });
-        let frames: Vec<Frame> = locked
+        let animation = &config.animation;
+        let mut frames: Vec<Frame> = locked
             .iter()
             .map(|(id, area, pane, terminal)| {
                 let focused = self.focused && *id == active;
+                let has_cursor = *id == active && (focused || self.copied.is_none());
                 Frame {
                     terminal,
                     area: *area,
                     focused,
-                    cursor_on: *id == active
-                        && (focused || self.copied.is_none())
-                        && (!self.blinking || phase.is_multiple_of(2)),
+                    cursor: match (has_cursor, self.blinking) {
+                        (true, true) => blink.opacity,
+                        (true, false) => 1.0,
+                        _ => 0.0,
+                    },
+                    trail: None,
+                    lag: pane.lag,
+                    flash: pane.flash(now, animation),
                     vi: pane.vi.as_ref(),
                     selection: pane.selected(),
                     link: self
@@ -417,16 +445,39 @@ impl App {
             .into_iter()
             .map(|divider| divider.rect)
             .collect();
+        let focus = Focus {
+            tab: self.tabs.current,
+            window: view.renderer.area(),
+            cell: view.renderer.cell_size(),
+            pane: active,
+            area: *active_area,
+        };
+        let split = (frames.len() > 1).then_some(*active_area);
+        let mut front = frames.iter_mut().find(|frame| frame.focused);
+        let caret = front.as_ref().and_then(|f| view.renderer.caret_rect(f));
+        let still = front.as_ref().is_none_or(|frame| frame.lag == 0.0);
+        let (trail, border) = self
+            .motion
+            .follow(now, focus, (caret, still), split, animation);
+        if let Some(frame) = &mut front {
+            frame.trail = trail;
+        }
         view.renderer.build(&Scene {
             frames: &frames,
             dividers: &dividers,
-            active: (frames.len() > 1).then_some(*active_area),
+            active: border,
             status,
         });
         let title = terminal.title().to_owned();
         drop(frames);
         drop(locked);
         view.renderer.draw();
+        let panes = shown
+            .iter()
+            .filter_map(|(id, _)| self.panes.get(id)?.moves_until(animation));
+        self.moving_until = panes.max().max(self.motion.end()).filter(|at| *at > now);
+        self.drawn_at = now;
+        self.clock_at = self.settings.config.status.next_change().map(|t| now + t);
         if title != self.title {
             view.host
                 .set_title(if title.is_empty() { "zestterm" } else { &title });
@@ -1004,6 +1055,13 @@ impl App {
             return;
         };
         let events = pane.session.terminal().take_events();
+        if visible
+            && events.iter().any(|event| matches!(event, Event::Bell))
+            && let Some(pane) = self.panes.get_mut(&id)
+            && pane.ring(Instant::now(), &self.settings.config.animation)
+        {
+            self.redraw();
+        }
         for event in events {
             match event {
                 Event::Copy { primary, text } => {
@@ -1020,6 +1078,15 @@ impl App {
                     if self.settings.config.clipboard.programs_can_read {
                         self.answer_clipboard(id, primary);
                     }
+                }
+                Event::LineEdited(done) => {
+                    if !done {
+                        self.notice = Some("the command line changed, nothing was edited".into());
+                    }
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.edit_done();
+                    }
+                    self.run_vi_keys(id);
                 }
                 _ if self.focused && visible => {}
                 Event::Bell => {
@@ -1085,9 +1152,27 @@ impl App {
         let Some(key) = keys::vi_key(key, self.modifiers) else {
             return;
         };
-        let Some(pane) = self.pane_mut() else { return };
-        match pane.vi_key(key) {
-            ViAction::None => {}
+        let Some(id) = self.active() else { return };
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.queue(key);
+        }
+        self.run_vi_keys(id);
+    }
+
+    fn run_vi_keys(&mut self, id: u32) {
+        while let Some(action) = self.panes.get_mut(&id).and_then(Pane::next_action) {
+            self.vi_action(id, action);
+            self.redraw();
+        }
+    }
+
+    fn vi_action(&mut self, id: u32, action: ViAction) {
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return;
+        };
+        match action {
+            ViAction::None | ViAction::Edit { .. } => {}
+            ViAction::Refused(reason) => self.notice = Some(reason),
             ViAction::Exit => pane.leave_vi(),
             ViAction::Yank(text) => {
                 let lines = text.lines().count();
@@ -1097,7 +1182,7 @@ impl App {
                 });
                 self.copy(text, LinuxClipboardKind::Clipboard);
                 if self.settings.config.selection.leave_vi_mode_on_yank
-                    && let Some(pane) = self.pane_mut()
+                    && let Some(pane) = self.panes.get_mut(&id)
                 {
                     pane.leave_vi();
                 }
@@ -1298,6 +1383,24 @@ impl App {
             self.waiting = None;
             self.redraw();
         }
+        if self.clock_at.is_some_and(|at| now >= at) {
+            self.clock_at = None;
+            self.redraw();
+        }
+        let late: Vec<u32> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.edited_until().is_some_and(|at| now >= at))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in late {
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.edit_done();
+            }
+            self.run_vi_keys(id);
+            self.redraw();
+        }
+        let edits = self.panes.values().filter_map(Pane::edited_until).min();
         let sync = self
             .shown()
             .iter()
@@ -1307,21 +1410,31 @@ impl App {
             self.redraw();
         }
         let blink = self.blinking.then(|| {
-            let interval = Duration::from_millis(self.settings.config.cursor.blink_interval);
-            let phase = (now - self.blink_from).as_millis() / interval.as_millis();
-            if self.blink_phase != phase {
-                self.blink_phase = phase;
+            if now >= self.blink_at {
                 self.redraw();
+                self.blink_at = now + self.blink(now).wait;
             }
-            self.blink_from + interval * (phase as u32 + 1)
+            self.blink_at
+        });
+        let moving = self.moving_until.is_some_and(|until| now < until + FRAME);
+        let motion = moving.then(|| {
+            let next = self.drawn_at + SHORTEST_FRAME;
+            if now < next {
+                return next;
+            }
+            self.redraw();
+            now + FRAME
         });
         [
             self.reload_at,
             self.compact_at,
             self.repeat_until,
+            self.clock_at,
+            edits,
             self.git.tick(now),
             sync.filter(|at| *at > now),
             blink,
+            motion,
         ]
         .into_iter()
         .flatten()

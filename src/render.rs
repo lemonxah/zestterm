@@ -10,6 +10,7 @@ use zestterm_vt::{
     Cell, CursorShape, Flags, PLACEHOLDER, Point, Row, Selection, SelectionKind, Terminal, ViMode,
 };
 
+use crate::animate::Corners;
 use crate::config::{Position, Settings};
 use crate::font::{ATLAS_SIZE, Fonts};
 use crate::layout::Rect;
@@ -17,6 +18,7 @@ use crate::pictures::Pictures;
 use crate::pty::GridSize;
 use crate::status::{Span, Status};
 use crate::theme::{self, Rgba};
+use crate::trail::Trail;
 
 const POINT: f32 = 96.0 / 72.0;
 const SCENE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -135,6 +137,7 @@ pub struct Renderer {
     status_from: usize,
     buttons: Vec<Button>,
     pictures: Pictures,
+    trail: Trail,
     present: wgpu::RenderPipeline,
     scene: wgpu::TextureView,
     scene_group: wgpu::BindGroup,
@@ -149,7 +152,10 @@ pub struct Frame<'a> {
     pub terminal: &'a Terminal,
     pub area: Rect,
     pub focused: bool,
-    pub cursor_on: bool,
+    pub cursor: f32,
+    pub trail: Option<Corners>,
+    pub lag: f32,
+    pub flash: f32,
     pub vi: Option<&'a ViMode>,
     pub selection: Option<Selection>,
     pub link: Option<Selection>,
@@ -161,6 +167,18 @@ pub struct Scene<'a> {
     pub dividers: &'a [Rect],
     pub active: Option<Rect>,
     pub status: Option<Status>,
+}
+
+struct Caret {
+    line: usize,
+    col: usize,
+    shape: CursorShape,
+}
+
+struct Lines {
+    first: usize,
+    count: usize,
+    shift: f32,
 }
 
 struct Button {
@@ -253,6 +271,14 @@ fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgba) -> Instance {
         color,
         kind: SOLID,
     }
+}
+
+fn clip(instance: &mut Instance, top: f32, bottom: f32) {
+    let [_, y, _, height] = instance.rect;
+    let start = y.max(top);
+    instance.source[1] += start - y;
+    instance.rect[1] = start;
+    instance.rect[3] = ((y + height).min(bottom) - start).max(0.0);
 }
 
 fn instance_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
@@ -439,6 +465,7 @@ impl Renderer {
             ],
         });
         let pictures = Pictures::new(&device, SCENE);
+        let trail = Trail::new(&device, SCENE);
         let font = &settings.config.font;
         let fonts = Fonts::new(&font.family, font.size * POINT * scale, font.line_height);
         Self {
@@ -462,6 +489,7 @@ impl Renderer {
             status_from: 0,
             buttons: Vec::new(),
             pictures,
+            trail,
             fonts,
             scale,
         }
@@ -595,13 +623,93 @@ impl Renderer {
         }
         let mut views = Vec::new();
         for frame in scene.frames {
-            for mut view in frame.terminal.images(self.cell_size()) {
-                view.target[0] += frame.area.x + self.padding();
-                view.target[1] += frame.area.y + self.padding();
-                views.push(view);
+            let lines = self.lines(frame);
+            let cell = self.cell_size();
+            let (left, top) = self.origin(frame);
+            let size = (frame.terminal.cols() as f32, frame.terminal.rows() as f32);
+            let inside = [left, top, size.0 * cell.0, size.1 * cell.1];
+            for mut view in frame.terminal.images_from(lines.first, lines.count, cell) {
+                view.target[0] += left;
+                view.target[1] += top - lines.shift;
+                if lines.shift == 0.0 || view.clip(inside) {
+                    views.push(view);
+                }
             }
         }
         self.pictures.set(views);
+    }
+
+    fn origin(&self, frame: &Frame) -> (f32, f32) {
+        let padding = self.padding();
+        (frame.area.x + padding, frame.area.y + padding)
+    }
+
+    fn thickness(&self) -> f32 {
+        (self.settings.config.cursor.thickness * self.scale)
+            .round()
+            .max(1.0)
+    }
+
+    fn lines(&self, frame: &Frame) -> Lines {
+        let height = self.fonts.cell.1 as f32;
+        let pixels = (frame.lag * height).round();
+        let whole = (pixels / height).floor();
+        let shift = pixels - whole * height;
+        Lines {
+            first: frame
+                .terminal
+                .view_top()
+                .saturating_add_signed(whole as isize),
+            count: frame.terminal.rows() + usize::from(shift > 0.0),
+            shift,
+        }
+    }
+
+    fn caret(&self, frame: &Frame) -> Option<Caret> {
+        if let Some(vi) = frame.vi {
+            let Point { line, col } = vi.cursor();
+            let shape = CursorShape::Block;
+            return Some(Caret { line, col, shape });
+        }
+        frame.terminal.cursor().map(|view| Caret {
+            line: frame.terminal.view_top() + view.row,
+            col: view.col,
+            shape: view
+                .shape
+                .unwrap_or_else(|| self.settings.config.cursor.shape.into()),
+        })
+    }
+
+    pub fn caret_rect(&self, frame: &Frame) -> Option<Rect> {
+        let Caret { line, col, shape } = self.caret(frame)?;
+        let lines = self.lines(frame);
+        let row = line.checked_sub(lines.first)?;
+        if row >= lines.count {
+            return None;
+        }
+        let (cw, ch) = self.cell_size();
+        let (left, top) = self.origin(frame);
+        let cell = frame.terminal.line(line).and_then(|row| row.cells.get(col));
+        let wide = cell.is_some_and(|cell| cell.flags.contains(Flags::WIDE));
+        let whole = Rect {
+            x: left + col as f32 * cw,
+            y: top + row as f32 * ch - lines.shift,
+            width: if wide { 2.0 * cw } else { cw },
+            height: ch,
+        };
+        let thickness = self.thickness();
+        Some(match shape {
+            CursorShape::Block => whole,
+            CursorShape::Bar => Rect {
+                width: thickness,
+                ..whole
+            },
+            CursorShape::Underline => Rect {
+                y: whole.y + ch - thickness,
+                height: thickness,
+                ..whole
+            },
+        })
     }
 
     fn marks(&self, frame: &Frame, matches: &[(Point, Point)], line: usize) -> Vec<Mark> {
@@ -652,6 +760,7 @@ impl Renderer {
     fn collect(&mut self, scene: &Scene) {
         self.instances.clear();
         self.buttons.clear();
+        self.trail.set(None);
         let base = &self.settings.theme;
         self.background = match scene.frames {
             [only] => {
@@ -718,39 +827,35 @@ impl Renderer {
             self.instances
                 .push(solid(x, y, width, height, theme.background));
         }
-        let left = frame.area.x + self.padding();
-        let top = frame.area.y + self.padding();
-        let (cw, ch) = (self.fonts.cell.0 as f32, self.fonts.cell.1 as f32);
+        let (left, top) = self.origin(frame);
+        let (cw, ch) = self.cell_size();
         let line = self.line();
-        let thickness = (self.settings.config.cursor.thickness * self.scale)
-            .round()
-            .max(1.0);
+        let thickness = self.thickness();
         let reverse = terminal.modes().reverse;
-        let view_top = terminal.view_top();
-        let cursor = match frame.vi {
-            Some(vi) => vi
-                .cursor()
-                .line
-                .checked_sub(view_top)
-                .map(|row| (vi.cursor().col, row, CursorShape::Block)),
-            None => terminal.cursor().filter(|_| frame.cursor_on).map(|view| {
-                let shape = view
-                    .shape
-                    .unwrap_or_else(|| self.settings.config.cursor.shape.into());
-                (view.col, view.row, shape)
-            }),
+        let lines = self.lines(frame);
+        let starts = (self.instances.len(), glyphs.len());
+        let opacity = if frame.vi.is_some() {
+            1.0
+        } else {
+            frame.cursor
         };
-        let matches = frame
-            .vi
-            .map_or_else(Vec::new, |vi| vi.visible_matches(terminal));
-        glyphs.reserve(terminal.cols() * terminal.rows());
+        let caret = self.caret(frame).filter(|_| opacity > 0.0);
+        if let Some(corners) = frame.trail {
+            let color = theme::faded(theme.cursor, opacity);
+            self.trail.set(Some((corners, color)));
+        }
+        let matches = frame.vi.map_or_else(Vec::new, |vi| {
+            vi.matches_from(terminal, lines.first, lines.count)
+        });
+        glyphs.reserve(terminal.cols() * lines.count);
         let blank = Cell::default();
-        for (r, row) in terminal.visible_rows().enumerate() {
-            let y = top + r as f32 * ch;
-            let hovered = frame
-                .link
-                .and_then(|link| link.columns(terminal, view_top + r));
-            let marks = self.marks(frame, &matches, view_top + r);
+        for (r, at) in (lines.first..lines.first + lines.count).enumerate() {
+            let Some(row) = terminal.line(at) else {
+                continue;
+            };
+            let y = top + r as f32 * ch - lines.shift;
+            let hovered = frame.link.and_then(|link| link.columns(terminal, at));
+            let marks = self.marks(frame, &matches, at);
             for c in 0..terminal.cols() {
                 let cell = row.cells.get(c).unwrap_or(&blank);
                 let x = left + c as f32 * cw;
@@ -774,14 +879,14 @@ impl Renderer {
                 if filled && !cell.flags.contains(Flags::WIDE_SPACER) {
                     self.instances.push(solid(x, y, width, ch, bg));
                 }
-                if let Some((col, cursor_row, shape)) = cursor
-                    && (col, cursor_row) == (c, r)
+                if let Some(caret) = &caret
+                    && (caret.col, caret.line) == (c, at)
                 {
-                    let color = theme.cursor;
-                    match shape {
+                    let color = theme::faded(theme.cursor, opacity);
+                    match caret.shape {
                         CursorShape::Block if frame.focused => {
                             self.instances.push(solid(x, y, width, ch, color));
-                            fg = theme.cursor_text;
+                            fg = theme::mixed(fg, theme.cursor_text, opacity);
                         }
                         CursorShape::Block => glyphs.extend([
                             solid(x, y, width, line, color),
@@ -814,6 +919,23 @@ impl Renderer {
                 }
                 self.push_glyph(glyphs, cell, x, y, fg);
             }
+        }
+        if lines.shift > 0.0 {
+            let bottom = top + terminal.rows() as f32 * ch;
+            let backgrounds = self.instances[starts.0..].iter_mut();
+            for instance in backgrounds.chain(&mut glyphs[starts.1..]) {
+                clip(instance, top, bottom);
+            }
+        }
+        if frame.flash > 0.0 {
+            let Rect {
+                x,
+                y,
+                width,
+                height,
+            } = frame.area;
+            let color = theme::faded(theme.foreground, frame.flash);
+            glyphs.push(solid(x, y, width, height, color));
         }
     }
 
@@ -914,15 +1036,7 @@ impl Renderer {
         } else {
             1.0
         };
-        let linear = |v: u8| {
-            let c = f64::from(v) / 255.0;
-            let value = if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            };
-            value * alpha
-        };
+        let linear = |v: u8| theme::linear(v) * alpha;
         let [r, g, b, _] = self.background;
         wgpu::Color {
             r: linear(r),
@@ -1058,6 +1172,7 @@ impl Renderer {
 
         let size = (self.config.width as f32, self.config.height as f32);
         self.pictures.prepare(&self.device, &self.queue, size);
+        self.trail.prepare(&self.queue, size);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1082,6 +1197,9 @@ impl Renderer {
             ];
             for (layer, range) in ranges.into_iter().enumerate() {
                 self.pictures.draw(&mut pass, layer);
+                if layer == 1 {
+                    self.trail.draw(&mut pass);
+                }
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.buffer.slice(..));

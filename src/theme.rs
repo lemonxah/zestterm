@@ -180,6 +180,26 @@ pub fn dim([r, g, b, a]: Rgba) -> Rgba {
     [less(r), less(g), less(b), a]
 }
 
+pub fn faded([r, g, b, a]: Rgba, opacity: f32) -> Rgba {
+    [r, g, b, (f32::from(a) * opacity).round() as u8]
+}
+
+pub fn mixed(from: Rgba, to: Rgba, share: f32) -> Rgba {
+    std::array::from_fn(|i| {
+        let (from, to) = (f32::from(from[i]), f32::from(to[i]));
+        (from + (to - from) * share).round() as u8
+    })
+}
+
+pub fn linear(v: u8) -> f64 {
+    let c = f64::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn opaque((r, g, b): Rgb) -> Rgba {
     [r, g, b, 255]
 }

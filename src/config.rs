@@ -3,16 +3,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use zestterm_vt::CursorShape;
 
+use crate::clock;
 use crate::host::Waker;
 use crate::keys::KeyMap;
 use crate::theme::Theme;
 
 pub const EXAMPLE: &str = include_str!("../config.toml");
+const LONGEST_ANIMATION: u64 = 5_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -20,10 +23,12 @@ pub struct Config {
     pub theme: String,
     pub prefix: Prefix,
     pub shell: Vec<String>,
+    pub shell_integration: ShellIntegration,
     pub scrollback: Scrollback,
     pub window: WindowConfig,
     pub font: FontConfig,
     pub cursor: CursorConfig,
+    pub animation: AnimationConfig,
     pub status: StatusConfig,
     pub sessions: SessionsConfig,
     pub selection: SelectionConfig,
@@ -40,6 +45,16 @@ pub struct Prefix(pub String);
 impl Default for Prefix {
     fn default() -> Self {
         Self("ctrl+a".into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct ShellIntegration(pub bool);
+
+impl Default for ShellIntegration {
+    fn default() -> Self {
+        Self(true)
     }
 }
 
@@ -133,6 +148,38 @@ impl Default for CursorConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnimationConfig {
+    pub enabled: bool,
+    pub cursor_trail: u64,
+    pub cursor_trail_start: usize,
+    pub cursor_fade: u64,
+    pub scroll: u64,
+    pub pane_focus: u64,
+    pub bell: u64,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cursor_trail: 400,
+            cursor_trail_start: 2,
+            cursor_fade: 200,
+            scroll: 200,
+            pane_focus: 250,
+            bell: 0,
+        }
+    }
+}
+
+impl AnimationConfig {
+    pub fn time(&self, setting: u64) -> Duration {
+        Duration::from_millis(if self.enabled { setting } else { 0 })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Position {
@@ -154,6 +201,19 @@ pub enum Segment {
     Search,
     Scroll,
     Size,
+    User,
+    Host,
+    Date,
+    Clock,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DirectoryStyle {
+    Home,
+    Full,
+    Name,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -163,6 +223,12 @@ pub struct StatusConfig {
     pub position: Position,
     pub left: Vec<Segment>,
     pub right: Vec<Segment>,
+    pub clock_format: String,
+    pub date_format: String,
+    pub text: String,
+    pub directory_style: DirectoryStyle,
+    pub git_counts: bool,
+    pub single_tab: bool,
 }
 
 impl Default for StatusConfig {
@@ -183,11 +249,29 @@ impl Default for StatusConfig {
                 Segment::Process,
                 Segment::Size,
             ],
+            clock_format: "%H:%M".into(),
+            date_format: "%a %d %b".into(),
+            text: String::new(),
+            directory_style: DirectoryStyle::Home,
+            git_counts: true,
+            single_tab: false,
         }
     }
 }
 
 impl StatusConfig {
+    pub fn next_change(&self) -> Option<Duration> {
+        let shown: Vec<&str> = [
+            (Segment::Clock, &self.clock_format),
+            (Segment::Date, &self.date_format),
+        ]
+        .into_iter()
+        .filter(|(segment, _)| self.shows(*segment))
+        .map(|(_, format)| format.as_str())
+        .collect();
+        (!shown.is_empty()).then(|| clock::until_change(&shown))
+    }
+
     pub fn shows(&self, segment: Segment) -> bool {
         self.enabled && self.left.iter().chain(&self.right).any(|s| *s == segment)
     }
@@ -314,6 +398,16 @@ fn parse_config(text: &str) -> Result<(Config, KeyMap), String> {
     config.font.line_height = config.font.line_height.clamp(0.5, 4.0);
     config.cursor.thickness = config.cursor.thickness.clamp(0.5, 20.0);
     config.cursor.blink_interval = config.cursor.blink_interval.clamp(50, 60_000);
+    let animation = &mut config.animation;
+    for time in [
+        &mut animation.cursor_trail,
+        &mut animation.scroll,
+        &mut animation.pane_focus,
+        &mut animation.bell,
+    ] {
+        *time = (*time).min(LONGEST_ANIMATION);
+    }
+    animation.cursor_fade = animation.cursor_fade.min(config.cursor.blink_interval);
     Ok((config, keys))
 }
 
@@ -442,6 +536,18 @@ mod tests {
         let error = parse_config("theme = \"x\"\n[window]\nopacty = 1\n").unwrap_err();
         assert!(error.starts_with("line 3"), "{error}");
         assert!(error.contains("opacty"), "{error}");
+    }
+
+    #[test]
+    fn animation_times_are_limited_and_can_be_switched_off() {
+        let (config, _) =
+            parse_config("[animation]\nscroll = 90000\ncursor_fade = 900\nbell = 100").unwrap();
+        let animation = config.animation;
+        assert_eq!(animation.scroll, LONGEST_ANIMATION);
+        assert_eq!(animation.cursor_fade, config.cursor.blink_interval);
+        assert_eq!(animation.time(animation.bell), Duration::from_millis(100));
+        let (config, _) = parse_config("[animation]\nenabled = false").unwrap();
+        assert_eq!(config.animation.time(400), Duration::ZERO);
     }
 
     #[test]
