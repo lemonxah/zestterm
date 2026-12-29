@@ -116,7 +116,8 @@ Each desktop window has a session: a background process, `zestterm-server`, that
 - A session is shown in one window at a time. Attaching it elsewhere closes the first window.
 - Closing a window ends its session. Set `on_close = "detach"` to keep it.
 - When a window crashes, is killed, or loses its desktop, the session is kept for `keep_lost` minutes and listed as `lost`. A desktop that stops the systemd units of its apps when it exits stops the session too.
-- Sessions do not survive a restart, or a logout when systemd-logind has `KillUserProcesses=yes`.
+- In zestwm, `zwmctl restart` opens the windows again with their sessions, unless `keep_lost` is 0.
+- Sessions do not survive a restart of the computer, or a logout when systemd-logind has `KillUserProcesses=yes`.
 - Shells keep the environment they started with, such as `WAYLAND_DISPLAY`. New panes use that of the current window.
 - A session started by another build of zestterm is opened with that build.
 - The background process parses the output too and keeps its own scrollback, about 35 MB for 10000 full lines.

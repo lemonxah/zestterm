@@ -14,6 +14,8 @@ mod pictures;
 mod process;
 mod pty;
 mod render;
+#[cfg(target_os = "linux")]
+mod restart;
 mod server;
 mod session;
 mod sessions;

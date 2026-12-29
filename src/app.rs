@@ -21,6 +21,8 @@ use crate::pane::{CellAt, Pane};
 use crate::process;
 use crate::pty::{GridSize, Launch, PtyError};
 use crate::render::{Frame, Renderer, Scene};
+#[cfg(target_os = "linux")]
+use crate::restart;
 use crate::session::Session;
 use crate::sessions::{self, SessionError};
 use crate::status::{self, TabLabel};
@@ -234,6 +236,10 @@ impl App {
                 let id = self.open(&program, None, size)?;
                 self.tabs.list.push(Tab::new(id));
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(name) = self.link.as_ref().and_then(Link::name) {
+            restart::offer(name);
         }
         self.lay_out();
         Ok(())
