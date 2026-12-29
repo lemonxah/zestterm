@@ -4,18 +4,36 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use half::f16;
-use image::{ImageFormat, ImageReader, Limits};
+use image::codecs::gif::GifDecoder;
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::metadata::LoopCount;
+use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits};
 
 use crate::graphics::Pixels;
 
 pub const MAX_BYTES: usize = 400 * 1024 * 1024;
 pub const MAX_SIDE: u32 = 16_384;
 const SDR_WHITE_NITS: f32 = 203.0;
+const HURRIED: u32 = 10;
+const UNHURRIED: u32 = 100;
 
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
-    pub pixels: Pixels,
+    pub frames: Vec<(Pixels, u32)>,
+    pub plays: u32,
+}
+
+impl Decoded {
+    fn still(width: u32, height: u32, pixels: Pixels) -> Self {
+        Self {
+            width,
+            height,
+            frames: vec![(pixels, 0)],
+            plays: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +41,93 @@ pub enum Transfer {
     Srgb,
     Linear,
     Pq,
+}
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_BYTES as u64);
+    limits
+}
+
+fn film<'a, D: AnimationDecoder<'a>>(
+    decoder: D,
+    (width, height): (u32, u32),
+    room: usize,
+) -> Option<Decoded> {
+    let plays = match decoder.loop_count() {
+        LoopCount::Infinite => 0,
+        LoopCount::Finite(plays) => plays.get(),
+    };
+    let size = expected(width, height, 4).ok()?;
+    let mut frames = Vec::new();
+    for frame in decoder.into_frames() {
+        let Ok(frame) = frame else { break };
+        if (frames.len() + 1) * size > room {
+            return None;
+        }
+        let (ms, parts) = frame.delay().numer_denom_ms();
+        let gap = ms / parts.max(1);
+        let gap = if gap <= HURRIED { UNHURRIED } else { gap };
+        let pixels = frame.into_buffer().into_raw();
+        if pixels.len() != size {
+            return None;
+        }
+        frames.push((Pixels::Srgb8(pixels.into()), gap));
+    }
+    (frames.len() > 1).then_some(Decoded {
+        width,
+        height,
+        frames,
+        plays,
+    })
+}
+
+fn moving(data: &[u8], room: usize) -> ImageResult<Option<Decoded>> {
+    let from = Cursor::new(data);
+    Ok(match image::guess_format(data)? {
+        ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(from)?;
+            decoder.set_limits(limits())?;
+            let size = decoder.dimensions();
+            let repeats = [&b"NETSCAPE2.0"[..], b"ANIMEXTS1.0"]
+                .iter()
+                .any(|mark| data.windows(mark.len()).any(|part| part == *mark));
+            film(decoder, size, room).map(|mut film| {
+                film.plays = match (repeats, film.plays) {
+                    (false, _) => 1,
+                    (true, 0) => 0,
+                    (true, again) => again.saturating_add(1),
+                };
+                film
+            })
+        }
+        ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(from)?;
+            decoder.set_limits(limits())?;
+            let size = decoder.dimensions();
+            let moves = decoder.has_animation();
+            moves.then(|| film(decoder, size, room)).flatten()
+        }
+        ImageFormat::Png => {
+            let decoder = PngDecoder::with_limits(from, limits())?;
+            let size = decoder.dimensions();
+            if decoder.is_apng()? {
+                film(decoder.apng()?, size, room)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
+pub fn animated(data: &[u8], room: usize) -> Result<Decoded, &'static str> {
+    match moving(data, room) {
+        Ok(Some(film)) => Ok(film),
+        _ => encoded(data, None),
+    }
 }
 
 pub fn encoded(data: &[u8], format: Option<ImageFormat>) -> Result<Decoded, &'static str> {
@@ -35,21 +140,17 @@ pub fn encoded(data: &[u8], format: Option<ImageFormat>) -> Result<Decoded, &'st
                 .map_err(|_| "unknown image format")?;
         }
     }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_BYTES as u64);
-    reader.limits(limits);
+    reader.limits(limits());
     let image = reader
         .decode()
         .map_err(|_| "could not decode image")?
         .into_rgba8();
     let (width, height) = image.dimensions();
-    Ok(Decoded {
+    Ok(Decoded::still(
         width,
         height,
-        pixels: Pixels::Srgb8(image.into_raw().into()),
-    })
+        Pixels::Srgb8(image.into_raw().into()),
+    ))
 }
 
 fn expected(width: u32, height: u32, stride: usize) -> Result<usize, &'static str> {
@@ -78,11 +179,7 @@ pub fn raw(data: Vec<u8>, width: u32, height: u32, alpha: bool) -> Result<Decode
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect()
     };
-    Ok(Decoded {
-        width,
-        height,
-        pixels: Pixels::Srgb8(pixels),
-    })
+    Ok(Decoded::still(width, height, Pixels::Srgb8(pixels)))
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -140,11 +237,11 @@ pub fn deep(
         pixels.extend(rgb.map(|c| f16::from_f32(c.clamp(0.0, 1000.0))));
         pixels.push(f16::from_f32(channel(3).clamp(0.0, 1.0)));
     }
-    Ok(Decoded {
+    Ok(Decoded::still(
         width,
         height,
-        pixels: Pixels::LinearF16(pixels.into()),
-    })
+        Pixels::LinearF16(pixels.into()),
+    ))
 }
 
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -367,9 +464,9 @@ pub fn sixel(data: &[u8]) -> Result<Decoded, &'static str> {
         row.resize(width, [0; 4]);
         pixels.extend(row.into_iter().flatten());
     }
-    Ok(Decoded {
-        width: width as u32,
-        height: height as u32,
-        pixels: Pixels::Srgb8(pixels.into()),
-    })
+    Ok(Decoded::still(
+        width as u32,
+        height as u32,
+        Pixels::Srgb8(pixels.into()),
+    ))
 }

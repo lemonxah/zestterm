@@ -18,7 +18,7 @@ The data is optional. Split long data by sending `more=1` on every command excep
 | `store` | Loads a picture under `id` without drawing it |
 | `place` | Draws the stored picture `id` at the cursor |
 | `delete` | Removes the picture `id`, or only its placement `place`. Without `id`, removes everything |
-| `query` | Reports the version, cell size in pixels, formats and colours |
+| `query` | Reports the version, cell size in pixels, formats, animated formats and colours |
 
 ## Loading
 
@@ -29,11 +29,14 @@ The data is optional. Split long data by sending `more=1` on every command excep
 | `width`, `height` | Pixels. Needed for every format except `auto` | |
 | `color` | `srgb`, `linear` (BT.709, 1.0 is SDR white), `pq` (BT.2100 PQ, 203 nits is SDR white). Applies to `rgba16` and `rgba16f` | `srgb` |
 | `compress` | `zlib` | none |
+| `animate` | `yes`, `no`. With `no` only the first picture of an animated PNG, GIF or WebP file is loaded | `yes` |
 | `from` | `data`, `file`, `temp`, `shm`. All but `data` send a path or name as the data | `data` |
 
 16-bit samples are little endian, in the order red, green, blue, alpha. Alpha is not premultiplied.
 
 A `temp` file is deleted after reading only if it is in a temporary folder and its path contains `tty-graphics-protocol`.
+
+Animated files play as often as the file says, and only while they are visible. An animation that needs more than 320 MB unpacked shows its first picture only, and so does an animated PNG with 16 bits per channel.
 
 ## Drawing
 

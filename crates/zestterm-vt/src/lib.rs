@@ -4,6 +4,7 @@ mod decode;
 mod diacritics;
 mod graphics;
 mod grid;
+mod motion;
 mod parser;
 mod terminal;
 mod text;

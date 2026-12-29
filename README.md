@@ -12,6 +12,7 @@ Early days: it runs a shell and full-screen programs such as nvim and htop, but 
 - Vim motions, visual selection and search over the whole scrollback, and vim changes on the command line
 - Mouse selection, clipboard, and Ctrl+click on links
 - Images with the kitty, sixel and iTerm2 protocols, and [our own](PROTOCOL.md)
+- Animated images: GIF, WebP and PNG files, and the kitty animation commands
 - Tabs, split panes, and sessions that keep running without a window
 - Animations for the cursor, scrolling, pane focus and the bell
 - Transparency, themes, a status line and rebindable keys, reloaded live when the files change
@@ -170,6 +171,7 @@ cursor_fade = 200
 scroll = 200
 pane_focus = 250
 bell = 0
+pictures = true
 ```
 
 | Setting | Meaning |
@@ -180,6 +182,7 @@ bell = 0
 | `scroll` | how long scrolling through the scrollback takes to settle. Long jumps move by one screen |
 | `pane_focus` | how long the border takes to move to another pane |
 | `bell` | how long a pane flashes when a program rings the bell |
+| `pictures` | whether animated images play. With `false` they stay on the frame they show |
 
 Full-screen programs such as nvim scroll by themselves, so `scroll` does not apply to them. Fading redraws the window about 16 times a second while the cursor blinks. `cursor_fade = 0` brings that back to twice a second.
 

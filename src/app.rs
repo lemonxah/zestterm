@@ -114,6 +114,7 @@ pub struct App {
     blink_at: Instant,
     motion: Motion,
     moving_until: Option<Instant>,
+    picture_at: Option<Instant>,
     drawn_at: Instant,
     waker: Waker,
     git: Git,
@@ -172,6 +173,7 @@ impl App {
             blink_at: Instant::now(),
             motion: Motion::default(),
             moving_until: None,
+            picture_at: None,
             drawn_at: Instant::now(),
             git: Git::new(waker.clone()),
             waker,
@@ -359,6 +361,15 @@ impl App {
                 return false;
             }
         }
+        let animation = &self.settings.config.animation;
+        self.picture_at = if animation.enabled && animation.pictures {
+            let panes = shown.iter().filter_map(|(id, _)| self.panes.get(id));
+            panes
+                .filter_map(|pane| pane.session.terminal().animate(now))
+                .min()
+        } else {
+            None
+        };
         let labels = if self.settings.config.status.shows(Segment::Tabs) {
             self.tab_labels()
         } else {
@@ -1387,6 +1398,10 @@ impl App {
             self.clock_at = None;
             self.redraw();
         }
+        if self.picture_at.is_some_and(|at| now >= at) {
+            self.picture_at = None;
+            self.redraw();
+        }
         let late: Vec<u32> = self
             .panes
             .iter()
@@ -1430,6 +1445,7 @@ impl App {
             self.compact_at,
             self.repeat_until,
             self.clock_at,
+            self.picture_at,
             edits,
             self.git.tick(now),
             sync.filter(|at| *at > now),

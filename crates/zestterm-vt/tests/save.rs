@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use zestterm_vt::{Colors, Row, Terminal};
 
@@ -56,6 +56,27 @@ fn pictures_are_kept_with_new_serials() {
     assert_eq!((before.len(), after.len()), (1, 1));
     assert_eq!(before[0].target, after[0].target);
     assert_ne!(before[0].serial, after[0].serial);
+}
+
+#[test]
+fn animations_go_on_after_a_restore() {
+    let mut original = Terminal::new(20, 5, 0);
+    original.set_pixel_size(200, 100);
+    original.feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
+    original.feed(b"\x1b_Ga=f,s=1,v=1,i=7,z=20;AAD//w==\x1b\\\x1b_Ga=a,i=7,r=1,z=20,s=3\x1b\\");
+    let mut restored = Terminal::restore(&original.save()).unwrap();
+    let start = Instant::now();
+    let mut serials = Vec::new();
+    for ms in [0, 20, 40] {
+        assert!(
+            restored
+                .animate(start + Duration::from_millis(ms))
+                .is_some()
+        );
+        serials.push(restored.images((10.0, 20.0))[0].serial);
+    }
+    assert_ne!(serials[0], serials[1]);
+    assert_eq!(serials[0], serials[2]);
 }
 
 #[test]

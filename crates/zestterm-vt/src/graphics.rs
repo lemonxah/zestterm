@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::alphabet::STANDARD as ALPHABET;
@@ -13,9 +14,11 @@ use crate::cell::{Cell, Color};
 use crate::decode::{self, Decoded, MAX_BYTES, Medium, Transfer};
 use crate::diacritics::DIACRITICS;
 use crate::grid::Row;
+use crate::motion::{DEFAULT_GAP, Motion, Playback};
 
 const QUOTA: usize = 320 * 1024 * 1024;
 const MAX_PLACEMENTS: usize = 4096;
+const MAX_FRAMES: usize = 10_000;
 pub const PLACEHOLDER: char = '\u{10eeee}';
 const UNREADABLE: &str = "EBADF:Failed to read image file";
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -24,6 +27,10 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_serial() -> u64 {
+    SERIAL.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Pixels {
@@ -106,13 +113,46 @@ impl ImageView {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Frame {
+    serial: u64,
+    gap: u32,
+    pixels: Pixels,
+}
+
+impl Frame {
+    fn new(pixels: Pixels, gap: u32) -> Self {
+        Self {
+            serial: fresh_serial(),
+            gap,
+            pixels,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Image {
     serial: u64,
     id: u32,
     number: u32,
     width: u32,
     height: u32,
-    pixels: Pixels,
+    frames: Vec<Frame>,
+    motion: Motion,
+}
+
+impl Image {
+    fn bytes(&self) -> usize {
+        self.frames.iter().map(|f| f.pixels.bytes()).sum()
+    }
+
+    fn shown(&self) -> Option<&Frame> {
+        self.frames.get(self.motion.current())
+    }
+
+    fn frame(&self, number: u32) -> Option<usize> {
+        let index = (number as usize).checked_sub(1)?;
+        (index < self.frames.len()).then_some(index)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,10 +371,13 @@ impl Graphics {
         let fresh: HashMap<u64, u64> = self
             .images
             .iter()
-            .map(|image| (image.serial, SERIAL.fetch_add(1, Ordering::Relaxed)))
+            .map(|image| (image.serial, fresh_serial()))
             .collect();
         for image in &mut self.images {
             image.serial = fresh[&image.serial];
+            for frame in &mut image.frames {
+                frame.serial = fresh_serial();
+            }
         }
         self.placements
             .retain_mut(|placement| match fresh.get(&placement.serial) {
@@ -357,27 +400,42 @@ impl Graphics {
             self.placements.retain(|p| !old.contains(&p.serial));
             self.images.retain(|i| i.id != id);
         }
-        let mut total: usize =
-            decoded.pixels.bytes() + self.images.iter().map(|i| i.pixels.bytes()).sum::<usize>();
-        while total > QUOTA && !self.images.is_empty() {
-            let unused = self
-                .images
-                .iter()
-                .position(|i| !self.placements.iter().any(|p| p.serial == i.serial));
-            let removed = self.images.remove(unused.unwrap_or(0));
-            self.placements.retain(|p| p.serial != removed.serial);
-            total -= removed.pixels.bytes();
-        }
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let size = decoded.frames.iter().map(|(p, _)| p.bytes()).sum();
+        self.make_room(size, None);
+        let serial = fresh_serial();
+        let motion = if decoded.frames.len() > 1 {
+            Motion::running(decoded.plays)
+        } else {
+            Motion::default()
+        };
+        let frames = decoded.frames.into_iter();
         self.images.push(Image {
             serial,
             id,
             number,
             width: decoded.width,
             height: decoded.height,
-            pixels: decoded.pixels,
+            frames: frames.map(|(p, gap)| Frame::new(p, gap)).collect(),
+            motion,
         });
         serial
+    }
+
+    fn make_room(&mut self, size: usize, growing: Option<u64>) -> bool {
+        let mut total = size + self.images.iter().map(Image::bytes).sum::<usize>();
+        while total > QUOTA {
+            let unused = self.images.iter().position(|i| {
+                Some(i.serial) != growing && !self.placements.iter().any(|p| p.serial == i.serial)
+            });
+            let oldest = (growing.is_none() && !self.images.is_empty()).then_some(0);
+            let Some(index) = unused.or(oldest) else {
+                return false;
+            };
+            let removed = self.images.remove(index);
+            self.placements.retain(|p| p.serial != removed.serial);
+            total -= removed.bytes();
+        }
+        true
     }
 
     fn free_id(&mut self) -> u32 {
@@ -513,31 +571,32 @@ impl Graphics {
         size: (usize, usize),
         cell: (f32, f32),
     ) -> Vec<ImageView> {
-        let mut views: Vec<ImageView> = Vec::new();
         if self.placements.is_empty() {
-            return views;
+            return Vec::new();
         }
+        let mut views: Vec<(u64, ImageView)> = Vec::new();
         let screen = [0.0, 0.0, size.0 as f32 * cell.0, size.1 as f32 * cell.1];
         let mut add = |image: &Image, z: i32, part: Option<([f32; 4], [f32; 4])>| {
-            let Some((target, source)) = part else {
+            let (Some((target, source)), Some(frame)) = (part, image.shown()) else {
                 return;
             };
-            if let Some(last) = views.last_mut()
-                && last.continues(image.serial, z, target, source)
+            if let Some((_, last)) = views.last_mut()
+                && last.continues(frame.serial, z, target, source)
             {
                 last.target[2] += target[2];
                 last.source[2] += source[2];
                 return;
             }
-            views.push(ImageView {
-                serial: image.serial,
+            let view = ImageView {
+                serial: frame.serial,
                 width: image.width,
                 height: image.height,
-                pixels: image.pixels.clone(),
+                pixels: frame.pixels.clone(),
                 target,
                 source,
                 z,
-            });
+            };
+            views.push((image.serial, view));
         };
         let mut floating = false;
         for placement in &self.placements {
@@ -583,8 +642,24 @@ impl Graphics {
                 }
             }
         }
-        views.sort_by_key(|view| (view.z, view.serial));
-        views
+        views.sort_by_key(|(image, view)| (view.z, *image));
+        views.into_iter().map(|(_, view)| view).collect()
+    }
+
+    pub fn moves(&self) -> bool {
+        self.images.iter().any(|image| image.frames.len() > 1)
+    }
+
+    pub fn animate(&mut self, visible: &[u64], now: Instant) -> Option<Instant> {
+        self.images
+            .iter_mut()
+            .filter(|image| image.frames.len() > 1)
+            .filter(|image| image.shown().is_some_and(|f| visible.contains(&f.serial)))
+            .filter_map(|image| {
+                let gaps: Vec<u32> = image.frames.iter().map(|f| f.gap).collect();
+                image.motion.advance(&gaps, now)
+            })
+            .min()
     }
 
     pub fn kitty(&mut self, data: &[u8], cursor: Cursor) -> Outcome {
@@ -595,6 +670,9 @@ impl Graphics {
             self.kitty = None;
             self.delete(&command, cursor);
             return Outcome::default();
+        }
+        if command.action == b'q' && command.get(b'e') != 0 {
+            return supported(&command);
         }
         let decoded = BASE64.decode(payload);
         let mut upload = match self.kitty.take() {
@@ -628,14 +706,160 @@ impl Graphics {
     }
 
     fn find(&self, command: &Command) -> Option<&Image> {
+        self.find_index(command).map(|index| &self.images[index])
+    }
+
+    fn find_index(&self, command: &Command) -> Option<usize> {
         let (id, number) = (command.number(b'i'), command.number(b'I'));
-        self.images.iter().rev().find(|image| {
+        self.images.iter().rposition(|image| {
             if id != 0 {
                 image.id == id
             } else {
                 number != 0 && image.number == number
             }
         })
+    }
+
+    fn load_frame(&mut self, command: &mut Command, data: Vec<u8>) -> Result<(), &'static str> {
+        let index = self.find_index(command).ok_or("ENOENT:no such image")?;
+        let decoded = load_kitty(command, data)?;
+        let image = &self.images[index];
+        let (width, height) = (image.width, image.height);
+        if decoded.width > width || decoded.height > height {
+            return Err(match (command.get(b'f'), command.medium) {
+                (100, b'f' | b't' | b's') => UNREADABLE,
+                _ => "EINVAL:the frame is larger than the image",
+            });
+        }
+        let Some((Pixels::Srgb8(over), _)) = decoded.frames.into_iter().next() else {
+            return Err("EINVAL:bad image data");
+        };
+        let edited = image.frame(command.number(b'r'));
+        let number = edited.unwrap_or(image.frames.len()) + 1;
+        command.values.insert(b'r', number as i64);
+        let base = match (edited, command.number(b'c')) {
+            (Some(index), _) => Some(index),
+            (None, 0) => None,
+            (None, base) => Some(image.frame(base).ok_or("EINVAL:no such frame")?),
+        };
+        let size = width as usize * height as usize * 4;
+        let (serial, full) = (image.serial, image.frames.len() >= MAX_FRAMES);
+        if edited.is_none() && (full || !self.make_room(size, Some(serial))) {
+            return Err("ENOSPC:no room for more frames");
+        }
+        let image = self.images.iter_mut().find(|i| i.serial == serial);
+        let image = image.ok_or("ENOENT:no such image")?;
+        let mut canvas: Arc<[u8]> = match base {
+            Some(index) => match &image.frames[index].pixels {
+                Pixels::Srgb8(pixels) => pixels.clone(),
+                Pixels::LinearF16(_) => return Err("EINVAL:only 8 bit images can move"),
+            },
+            None => {
+                let color = command.number(b'Y').to_be_bytes();
+                color.into_iter().cycle().take(size).collect()
+            }
+        };
+        let stamp = Stamp {
+            from: (0, 0),
+            to: (command.number(b'x') as usize, command.number(b'y') as usize),
+            size: (decoded.width as usize, decoded.height as usize),
+            replace: command.get(b'X') == 1,
+        };
+        stamp.press(
+            Arc::make_mut(&mut canvas),
+            width as usize,
+            &over,
+            decoded.width as usize,
+        );
+        let gap = gap(command.get(b'z'));
+        match edited {
+            Some(index) => {
+                let gap = gap.unwrap_or(image.frames[index].gap);
+                image.frames[index] = Frame::new(Pixels::Srgb8(canvas), gap);
+            }
+            None => {
+                let gap = gap.unwrap_or(DEFAULT_GAP);
+                image.frames.push(Frame::new(Pixels::Srgb8(canvas), gap));
+            }
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, command: &Command) -> Result<(), &'static str> {
+        let index = self.find_index(command).ok_or("ENOENT:no such image")?;
+        let image = &mut self.images[index];
+        if let (Some(frame), Some(gap)) =
+            (image.frame(command.number(b'r')), gap(command.get(b'z')))
+        {
+            image.frames[frame].gap = gap;
+        }
+        if let Some(frame) = image.frame(command.number(b'c')) {
+            image.motion.show(frame);
+        }
+        match command.get(b's') {
+            1 => image.motion.set_playback(Playback::Stopped),
+            2 => image.motion.set_playback(Playback::Waiting),
+            3 => image.motion.set_playback(Playback::Running),
+            _ => {}
+        }
+        if let Some(plays) = command.number(b'v').checked_sub(1) {
+            image.motion.set_plays(plays);
+        }
+        Ok(())
+    }
+
+    fn compose(&mut self, command: &Command) -> Result<(), &'static str> {
+        let index = self.find_index(command).ok_or("ENOENT:no such image")?;
+        let image = &mut self.images[index];
+        let from = image.frame(command.number(b'r'));
+        let from = from.ok_or("ENOENT:no such source frame")?;
+        let to = image.frame(command.number(b'c'));
+        let to = to.ok_or("ENOENT:no such destination frame")?;
+        let (width, height) = (image.width as usize, image.height as usize);
+        let [x, y, w, h, left, top] = b"xywhXY".map(|key| command.number(key) as usize);
+        let stamp = Stamp {
+            from: (left, top),
+            to: (x, y),
+            size: (
+                if w == 0 { width } else { w },
+                if h == 0 { height } else { h },
+            ),
+            replace: command.get(b'C') == 1,
+        };
+        if !stamp.fits(stamp.to, (width, height)) {
+            return Err("EINVAL:the destination rectangle is out of bounds");
+        }
+        if !stamp.fits(stamp.from, (width, height)) {
+            return Err("EINVAL:the source rectangle is out of bounds");
+        }
+        if from == to && x.abs_diff(left) < stamp.size.0 && y.abs_diff(top) < stamp.size.1 {
+            return Err("EINVAL:the rectangles overlap in the same frame");
+        }
+        let (Pixels::Srgb8(over), Pixels::Srgb8(under)) =
+            (&image.frames[from].pixels, &image.frames[to].pixels)
+        else {
+            return Err("EINVAL:only 8 bit images can move");
+        };
+        let (over, mut canvas) = (over.clone(), under.clone());
+        stamp.press(Arc::make_mut(&mut canvas), width, &over, width);
+        image.frames[to] = Frame::new(Pixels::Srgb8(canvas), image.frames[to].gap);
+        Ok(())
+    }
+
+    fn delete_frame(&mut self, command: &Command, free: bool) {
+        let Some(index) = self.find_index(command) else {
+            return;
+        };
+        let image = &mut self.images[index];
+        if image.frames.len() > 1 {
+            let number = command.number(b'r').max(1) as usize;
+            let frame = number.min(image.frames.len()) - 1;
+            image.frames.remove(frame);
+            image.motion.removed(frame, image.frames.len());
+        } else if free {
+            let removed = self.images.remove(index);
+            self.placements.retain(|p| p.serial != removed.serial);
+        }
     }
 
     fn run_kitty(
@@ -651,6 +875,16 @@ impl Graphics {
         let action = command.action;
         if command.values.contains_key(&b'e') {
             return Err("EINVAL:unsupported query");
+        }
+        match action {
+            b'f' => return self.load_frame(command, data).map(|()| None),
+            b'c' => return self.compose(command).map(|()| None),
+            b'a' => {
+                let quiet = command.get(b'q').max(1);
+                command.values.insert(b'q', quiet);
+                return self.control(command).map(|()| None);
+            }
+            _ => {}
         }
         let serial = match action {
             0 | b't' | b'T' | b'q' => {
@@ -741,6 +975,7 @@ impl Graphics {
         };
         let line = cursor.top + y - 1;
         match mode.to_ascii_lowercase() {
+            b'f' => self.delete_frame(command, free),
             b'a' => self.remove(free, |p| !p.floating && p.last_line() >= cursor.top),
             b'i' | b'n' | b'r' => {
                 let id = command.number(b'i');
@@ -873,7 +1108,7 @@ impl Graphics {
         if options.get("inline") != Some(&"1") {
             return None;
         }
-        let decoded = decode::encoded(data, None).ok()?;
+        let decoded = decode::animated(data, QUOTA).ok()?;
         let length = |key: &str, cell: f32, total: usize| {
             let text = options.get(key).copied().unwrap_or("auto");
             let number = |text: &str| text.parse::<f32>().ok().filter(|n| *n > 0.0);
@@ -969,7 +1204,7 @@ impl Graphics {
             "query" => {
                 let (w, h) = cursor.cell;
                 let details = format!(
-                    ",version=1,cell={}x{},formats=png+jpeg+gif+webp+bmp+rgb8+rgba8+rgba16+rgba16f,colors=srgb+linear+pq",
+                    ",version=1,cell={}x{},formats=png+jpeg+gif+webp+bmp+rgb8+rgba8+rgba16+rgba16f,animated=png+gif+webp,colors=srgb+linear+pq",
                     w.round(),
                     h.round()
                 );
@@ -1049,6 +1284,113 @@ impl Graphics {
             rows: size.1.ceil() as usize,
         };
         Ok((String::new(), (text("cursor") != "stay").then_some(advance)))
+    }
+}
+
+struct Stamp {
+    from: (usize, usize),
+    to: (usize, usize),
+    size: (usize, usize),
+    replace: bool,
+}
+
+impl Stamp {
+    fn fits(&self, at: (usize, usize), area: (usize, usize)) -> bool {
+        at.0 + self.size.0 <= area.0 && at.1 + self.size.1 <= area.1
+    }
+
+    fn press(&self, canvas: &mut [u8], width: usize, over: &[u8], over_width: usize) {
+        let cols = self.size.0.min(width.saturating_sub(self.to.0));
+        let height = canvas.len() / 4 / width.max(1);
+        let rows = self.size.1.min(height.saturating_sub(self.to.1));
+        if cols == 0 {
+            return;
+        }
+        for row in 0..rows {
+            let to = 4 * ((self.to.1 + row) * width + self.to.0);
+            let from = 4 * ((self.from.1 + row) * over_width + self.from.0);
+            let (Some(under), Some(over)) = (
+                canvas.get_mut(to..to + 4 * cols),
+                over.get(from..from + 4 * cols),
+            ) else {
+                return;
+            };
+            if self.replace {
+                under.copy_from_slice(over);
+                continue;
+            }
+            let pixels = under.as_chunks_mut::<4>().0.iter_mut();
+            for (under, over) in pixels.zip(over.as_chunks::<4>().0) {
+                *under = blend(*under, *over);
+            }
+        }
+    }
+}
+
+fn blend(under: [u8; 4], over: [u8; 4]) -> [u8; 4] {
+    if over[3] == 255 || under[3] == 0 {
+        return over;
+    }
+    let (above, below) = (u32::from(over[3]), u32::from(under[3]));
+    if above == 0 {
+        return under;
+    }
+    let share = below * (255 - above);
+    let total = above * 255 + share;
+    let mut out = [0; 4];
+    for channel in 0..3 {
+        let sum = u32::from(over[channel]) * above * 255 + u32::from(under[channel]) * share;
+        out[channel] = ((sum + total / 2) / total) as u8;
+    }
+    out[3] = ((total + 127) / 255) as u8;
+    out
+}
+
+fn gap(asked: i64) -> Option<u32> {
+    (asked != 0).then(|| u32::try_from(asked.max(0)).unwrap_or(u32::MAX))
+}
+
+fn supported(command: &Command) -> Outcome {
+    let action = u8::try_from(command.get(b'e')).unwrap_or(0);
+    let keys: &[u8] = match action {
+        b't' | b'q' => b"tofsvSO",
+        b'T' => b"tofsvSOpxywhXYcrCUz",
+        b'p' => b"pxywhXYcrCUz",
+        b'd' => b"dpxyz",
+        b'f' => b"tofsvSOxycrzXY",
+        b'a' => b"svrcz",
+        b'c' => b"rcxywhXYC",
+        _ => b"",
+    };
+    let mut reply = format!("i={}", command.number(b'i'));
+    if !keys.is_empty() {
+        reply.push_str(&format!(",e={}", char::from(action)));
+    }
+    for key in keys {
+        let letter = match key {
+            b't' => command.medium,
+            b'o' => command.compression,
+            b'd' => command.delete,
+            _ => 0,
+        };
+        let value = command.get(*key);
+        let known = match key {
+            b'f' => [24, 32, 100].contains(&value),
+            b's' if action == b'a' => (1..=3).contains(&value),
+            b'C' | b'U' => value == 1,
+            b'X' if action == b'f' => value == 1,
+            _ => value != 0,
+        };
+        if letter != 0 {
+            reply.push_str(&format!(",{}={}", char::from(*key), char::from(letter)));
+        } else if known {
+            reply.push_str(&format!(",{}={value}", char::from(*key)));
+        }
+    }
+    let wanted = command.number(b'i') != 0 && command.get(b'q') == 0;
+    Outcome {
+        reply: wanted.then(|| format!("\x1b_G{reply};OK\x1b\\")),
+        advance: None,
     }
 }
 
@@ -1142,7 +1484,8 @@ fn load_zest(
         _ => return Err("unknown color"),
     };
     let result = match text("format") {
-        "" | "auto" => decode::encoded(&data, None),
+        "" | "auto" if text("animate") == "no" => decode::encoded(&data, None),
+        "" | "auto" => decode::animated(&data, QUOTA),
         "rgb8" => decode::raw(data, width, height, false),
         "rgba8" => decode::raw(data, width, height, true),
         "rgba16" => decode::deep(&data, width, height, false, transfer),
@@ -1167,7 +1510,16 @@ fn kitty_reply(command: &Command, result: Result<Option<Advance>, &'static str>)
     };
     let reply = message.filter(|_| id != 0 || number != 0).map(|message| {
         let mut keys = Vec::new();
-        for (name, value) in [("i", id), ("I", number), ("p", command.number(b'p'))] {
+        let frame = match command.action {
+            b'f' | b'a' => command.number(b'r'),
+            _ => 0,
+        };
+        for (name, value) in [
+            ("i", id),
+            ("I", number),
+            ("p", command.number(b'p')),
+            ("r", frame),
+        ] {
             if value != 0 {
                 keys.push(format!("{name}={value}"));
             }

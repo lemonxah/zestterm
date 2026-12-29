@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -284,6 +285,16 @@ impl Terminal {
         let graphics = &screen.graphics[usize::from(screen.on_alt)];
         let lines = (top..top + rows).map_while(|line| self.line(line));
         graphics.views(lines, top as i64, (screen.cols, rows), cell)
+    }
+
+    pub fn animate(&mut self, now: Instant) -> Option<Instant> {
+        let on_alt = usize::from(self.screen.on_alt);
+        if !self.screen.graphics[on_alt].moves() {
+            return None;
+        }
+        let cell = self.screen.image_cursor().cell;
+        let visible: Vec<u64> = self.images(cell).iter().map(|view| view.serial).collect();
+        self.screen.graphics[on_alt].animate(&visible, now)
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {

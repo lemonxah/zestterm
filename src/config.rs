@@ -158,6 +158,7 @@ pub struct AnimationConfig {
     pub scroll: u64,
     pub pane_focus: u64,
     pub bell: u64,
+    pub pictures: bool,
 }
 
 impl Default for AnimationConfig {
@@ -170,6 +171,7 @@ impl Default for AnimationConfig {
             scroll: 200,
             pane_focus: 250,
             bell: 0,
+            pictures: true,
         }
     }
 }
